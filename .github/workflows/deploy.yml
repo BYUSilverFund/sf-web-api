@@ -54,9 +54,22 @@ jobs:
       - name: Set up Python
         uses: actions/setup-python@v5
         with:
-          python-version: "3.13"
+          python-version: ${{ github.ref_name == 'dev' && '3.14' || '3.13' }}
           cache: pip
           cache-dependency-path: requirements.txt
+
+      - name: Verify development deployment target
+        if: github.ref_name == 'dev'
+        env:
+          EB_APP_NAME: ${{ vars.EB_APP_NAME }}
+          EB_ENV_NAME: ${{ vars.EB_ENV_NAME }}
+          EB_S3_BUCKET: ${{ vars.EB_S3_BUCKET }}
+        run: |
+          test "$(aws sts get-caller-identity --query Account --output text)" = "673541324313"
+          test "$AWS_REGION" = "us-west-2"
+          test "$EB_APP_NAME" = "dev-sf-web-api"
+          test "$EB_ENV_NAME" = "dev-sf-web-api-env"
+          test "$EB_S3_BUCKET" = "dev-eb-sf-web-api"
 
       - name: Install dependencies
         run: |
@@ -82,7 +95,12 @@ jobs:
           kill "$APP_PID" || true
           exit 1
 
-      - name: Package application
+      - name: Package development application
+        if: github.ref_name == 'dev'
+        run: python scripts/package_deployment.py --output app.zip
+
+      - name: Package production application
+        if: github.ref_name == 'prod'
         run: |
           zip -r app.zip . -x "*.git*" "*.venv*" "__pycache__/*"
 

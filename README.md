@@ -233,8 +233,10 @@ Current retrieval reads `chatbot.ingestion_state` and `chatbot.embeddings`, with
 is a legacy manifest/chunks schema; `002_chatbot_ingestion_schema.sql` describes
 the current contract. Apply schema changes only as a separately reviewed action;
 these files do not automatically migrate existing tables. No schema is applied
-as part of the consolidation. Fund/document filtering and complete extraction
-span/revision persistence are not currently implemented in this contract.
+as part of deployment. Fund filtering and native source metadata are supported;
+the reader retains legacy PDF retrieval before migration 004. Native Office
+citations and verified S3 originals require separately reviewed migration 004
+and native document publication. See [deployment preparation](docs/chatbot-deployment.md).
 
 Offline verification runs with `pytest`; tests cover the actual production API
 code with external services mocked. `tests/services/test_chatbot_evaluation_contract.py`
@@ -243,18 +245,24 @@ when available. Set `SF_EVALUATION_ADAPTER` to that parser's absolute path for o
 checkout layouts. With an isolated API checkout, only the sibling consumer check
 skips. No permanent development server is needed for these tests.
 
-Optional developer-only Phoenix tracing is implemented by the local observability
-integration documented below. Authenticated response ratings and agent-assisted
-diagnosis remain future work.
+The optional tracing and authenticated local response feedback implementations
+are described below. Hosted annotation delivery is separately opt-in; any
+agent-assisted diagnosis or changes still require their own reviewed workflow.
 See the sibling `sf-chatbot/docs/evaluation.md` for authenticated development
 commands, paid judge opt-in, historical rescoring and limitations.
 
-## Optional local chatbot tracing
+## Optional chatbot tracing
+
+See [Hosted Arize setup](docs/hosted-arize.md) for opt-in Arize AX Free or Phoenix
+Cloud tracing, durable feedback annotation delivery, synthetic verification, and
+privacy boundaries. Hosted export remains disabled by default and prohibited in
+production. No account, credentials or deployment has been validated yet.
 
 See [Local chatbot observability](docs/chatbot-observability.md) for Phoenix setup,
 environment variables, authenticated SSE requests, trace correlation, offline
-tests, troubleshooting, and privacy. Tracing is disabled by default and restricted
-to an explicitly configured local development environment and loopback collector.
+tests, troubleshooting, and privacy. Local Phoenix remains the backward-compatible
+default; tracing requires an explicit development environment. Hosted destinations
+require the additional opt-in described above.
 
 See [Recovered chatbot fund selection](docs/fund-selector-recovery.md) for the
 optional fund request contract, local restart commands, isolation rules and

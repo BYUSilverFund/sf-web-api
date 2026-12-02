@@ -125,6 +125,8 @@ def valid_jwt_token():
 @pytest.fixture(autouse=True)
 def set_test_env_vars(monkeypatch):
     """Set required environment variables for testing."""
+    monkeypatch.delenv("CHATBOT_LOCAL_RESEARCH_DIR", raising=False)
+    monkeypatch.delenv("CHATBOT_LOCAL_RESEARCH_ALLOW_BEDROCK", raising=False)
     monkeypatch.setenv("CHATBOT_TRACE_CONTENT_ENABLED", "false")
     monkeypatch.setenv("COGNITO_REGION", "us-east-1")
     monkeypatch.setenv("COGNITO_USER_POOL_ID", "us-east-1_test123")

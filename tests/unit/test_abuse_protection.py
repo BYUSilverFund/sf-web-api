@@ -147,3 +147,28 @@ def test_rejects_chunked_oversized_request_body():
     )
 
     assert sent_messages[0]["status"] == 413
+
+
+def test_feedback_has_separate_rate_bucket():
+    app = FastAPI()
+    app.add_middleware(
+        AbuseProtectionMiddleware,
+        max_request_body_bytes=1024,
+        chat_limit=RouteLimit(1, 1),
+        export_limit=RouteLimit(1, 1),
+        feedback_limit=RouteLimit(2, 1),
+    )
+
+    @app.post("/chat/feedback")
+    def feedback():
+        return {"status": "saved"}
+
+    @app.post("/chat/stream")
+    def chat():
+        return {"ok": True}
+
+    client = TestClient(app)
+    assert client.post("/chat/feedback").status_code == 200
+    assert client.post("/chat/feedback").status_code == 200
+    assert client.post("/chat/feedback").status_code == 429
+    assert client.post("/chat/stream").status_code == 200

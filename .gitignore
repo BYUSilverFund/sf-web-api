@@ -220,3 +220,21 @@ __pycache__/
 
 # Test reports
 test-results.xml
+
+# Private local chatbot feedback, regressions, and answer artifacts
+/.local-chatbot/
+/.feedback/
+
+# Private environment variants, document caches, and generated deployment bundles
+.env.*
+/.retrieval-runs/
+/pptx&xls/
+*.sqlite3
+*.sqlite3-*
+*.zip
+*.manifest.json
+*.pdf
+*.pptx
+*.xlsx
+*.xlsm
+*.docx

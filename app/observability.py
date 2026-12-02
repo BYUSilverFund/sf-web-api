@@ -1,7 +1,7 @@
-"""Optional local Phoenix tracing. No automatic payload or exception capture.
+"""Optional local Phoenix or opt-in hosted Arize tracing. No automatic payload or exception capture.
 
 Own the provider rather than replacing OpenTelemetry's process-wide singleton.
-Tests can inject an exporter; production always uses bounded batch export.
+Tests can inject an exporter; the runtime uses bounded batch export.
 """
 
 import inspect
@@ -12,9 +12,9 @@ from contextlib import asynccontextmanager, contextmanager
 from functools import wraps
 from contextvars import ContextVar
 from time import perf_counter
-from urllib.parse import urlsplit, urlunsplit
 
 import anyio
+import requests
 from openinference.semconv.trace import SpanAttributes as Attributes
 from opentelemetry import trace
 from opentelemetry.exporter.otlp.proto.http.trace_exporter import OTLPSpanExporter
@@ -27,63 +27,48 @@ from starlette.concurrency import iterate_in_threadpool
 from starlette.responses import StreamingResponse
 
 from app.trace_content import RequestContentCapture
+from app.telemetry_destination import collector_endpoint, configured, enabled
+from app.services import feedback_delivery
 
 logger = logging.getLogger(__name__)
 _provider: TracerProvider | None = None
 _configured_endpoint: str | None = None
+_destination = None
+_dispatcher = None
+_feedback_identity = ContextVar("silverfund_feedback_identity", default=None)
 _selected_fund = ContextVar("silverfund_fund", default="all_funds")
 _noop = trace.NoOpTracerProvider().get_tracer(__name__)
 
 
-def collector_endpoint(value: str) -> str:
-    """Accept a local Phoenix base URL or its explicit HTTP/protobuf endpoint."""
-    url = urlsplit(value)
-    if (
-        url.scheme not in {"http", "https"}
-        or url.hostname not in {"localhost", "127.0.0.1", "::1"}
-        or url.username
-        or url.password
-        or url.query
-        or url.fragment
-        or url.path.rstrip("/") not in {"", "/v1/traces"}
-    ):
-        raise ValueError("Expected a loopback Phoenix HTTP collector URL")
-    return urlunsplit((url.scheme, url.netloc, "/v1/traces", "", ""))
-
-
 def initialize(*, exporter: SpanExporter | None = None) -> TracerProvider | None:
-    """Initialize once at lifespan startup; never contact Phoenix at startup."""
-    global _provider, _configured_endpoint
+    """Initialize once at lifespan startup without a collector network probe."""
+    global _provider, _configured_endpoint, _destination, _dispatcher
     if _provider is not None:
         return _provider
-    if os.getenv("CHATBOT_OBSERVABILITY_ENABLED", "").lower() != "true":
-        return None
-    if os.getenv("APP_ENVIRONMENT", "").lower() not in {"local", "development", "dev"}:
-        logger.warning(
-            "Chatbot tracing requires an explicit local/development environment"
-        )
-        return None
     provider = None
     try:
-        endpoint = collector_endpoint(
-            os.getenv("PHOENIX_COLLECTOR_ENDPOINT", "http://localhost:6006")
-        )
-        key = os.getenv("PHOENIX_API_KEY", "").strip()
+        destination = configured(require_key=exporter is None)
+        if destination is None:
+            return None
+        endpoint = destination.endpoint
         if exporter is None:
-            if not key:
-                raise ValueError("Phoenix API key required")
+            options = {}
+            if destination.kind != "local_phoenix":
+                session = requests.Session()
+                session.max_redirects = 0
+                session.trust_env = False
+                options["session"] = session
             exporter = OTLPSpanExporter(
                 endpoint=endpoint,
-                headers={"Authorization": f"Bearer {key}"},
+                headers=destination.headers,
                 timeout=2,
+                **options,
             )
         provider = TracerProvider(
             resource=Resource.create(
                 {
                     "service.name": "sf-web-api",
-                    "openinference.project.name": os.getenv(
-                        "PHOENIX_PROJECT_NAME", "silverfund-local"
-                    ),
+                    "openinference.project.name": destination.project,
                 }
             ),
             sampler=ALWAYS_ON,
@@ -100,19 +85,40 @@ def initialize(*, exporter: SpanExporter | None = None) -> TracerProvider | None
         )
         _provider = provider
         _configured_endpoint = endpoint
+        _destination = destination
+        if enabled("CHATBOT_FEEDBACK_EXPORT_ENABLED"):
+            try:
+                _dispatcher = feedback_delivery.Dispatcher(destination)
+                _dispatcher.start()
+            except Exception:
+                _dispatcher = None
+                logger.warning(
+                    "Feedback dispatcher unavailable; local feedback retained"
+                )
     except Exception:
         # Do not include exception text: malformed configuration may contain secrets.
-        logger.warning("Chatbot tracing unavailable; check local Phoenix configuration")
+        logger.warning("Chatbot tracing unavailable; check telemetry configuration")
+        _provider = None
+        _configured_endpoint = None
+        _destination = None
+        _dispatcher = None
         if provider is not None:
-            provider.shutdown()
+            try:
+                provider.shutdown()
+            except Exception:
+                pass
     return _provider
 
 
 def shutdown() -> None:
     """Drain the bounded queue on application shutdown, never per SSE event."""
-    global _provider, _configured_endpoint
+    global _provider, _configured_endpoint, _destination, _dispatcher
     provider, _provider = _provider, None
     _configured_endpoint = None
+    _destination = None
+    dispatcher, _dispatcher = _dispatcher, None
+    if dispatcher is not None:
+        dispatcher.stop()
     if provider is not None:
         try:
             provider.shutdown()
@@ -144,6 +150,36 @@ def request_metadata(request_id: str) -> None:
     span = current_span()
     span.set_attribute("silverfund.request_id", request_id)
     span.set_attribute(Attributes.METADATA, json.dumps({"request_id": request_id}))
+    identity = _feedback_identity.get()
+    if identity and _destination and span.is_recording():
+        context = span.get_span_context()
+        feedback_delivery.record_link(
+            request_id,
+            *identity,
+            f"{context.trace_id:032x}",
+            f"{context.span_id:016x}",
+            _selected_fund.get(),
+            _destination,
+        )
+
+
+def with_feedback_identity(iterator, subject, issuer):
+    """Bind server-owned identity only while advancing the threadpool generator."""
+    try:
+        while True:
+            token = _feedback_identity.set((subject, issuer))
+            try:
+                try:
+                    item = next(iterator)
+                except StopIteration:
+                    return
+            finally:
+                _feedback_identity.reset(token)
+            yield item
+    finally:
+        close = getattr(iterator, "close", None)
+        if close is not None:
+            close()
 
 
 @contextmanager
@@ -165,6 +201,8 @@ def _request_content_capture(span, question):
     """Fail closed unless both the active provider and current config are local."""
     if (
         _provider is None
+        or _destination is None
+        or _destination.kind != "local_phoenix"
         or not span.is_recording()
         or os.getenv("CHATBOT_TRACE_CONTENT_ENABLED", "").lower() != "true"
         or os.getenv("CHATBOT_OBSERVABILITY_ENABLED", "").lower() != "true"

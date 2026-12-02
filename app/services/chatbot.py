@@ -15,6 +15,18 @@ from sqlalchemy import text
 from botocore.config import Config
 
 from app.db import engine
+from app.services import local_research, chatbot_holdings
+from app.services.chatbot_context import resolve as resolve_context
+from app.services.chatbot_research import (
+    TARGET_QUESTION,
+    asserts_fund_purchase,
+    thesis_answer,
+    is_research_question,
+    requested_tickers,
+    research_answer,
+    research_sources,
+    source_reference,
+)
 from app.funds import FUND_ALIASES, mentioned_funds
 from app import observability as telemetry
 from app.telemetry_costs import initialize_cost, record_usage_cost
@@ -187,22 +199,32 @@ def embed_question(question: str) -> list[float]:
     return [float(value) for value in embedding]
 
 
-FUND_FILTER_SQL = """AND (:fund IS NULL OR (
+# All Funds includes known owned documents and explicit shared sources only.
+_ALL_FUND_SQL = ",".join(
+    "'" + a.replace("'", "''") + "'" for names in FUND_ALIASES.values() for a in names
+)
+FUND_FILTER_SQL = (
+    """AND ((
                     to_jsonb(chunks)->>'document_scope' = 'shared'
                     AND NULLIF(BTRIM(to_jsonb(chunks)->>'fund'), '') IS NULL
                   ) OR (
                     to_jsonb(chunks)->>'document_scope' = 'fund'
-                    AND lower(BTRIM(to_jsonb(chunks)->>'fund')) = ANY(:fund_aliases)
+                    AND ((:fund IS NULL AND lower(BTRIM(to_jsonb(chunks)->>'fund')) IN ("""
+    + _ALL_FUND_SQL
+    + """))
+                         OR (:fund IS NOT NULL AND lower(BTRIM(to_jsonb(chunks)->>'fund')) = ANY(:fund_aliases)))
                   ))
 """
+)
 
 
 @telemetry.traced("chatbot.retrieval", "RETRIEVER")
 def retrieve_sources(
-    embedding: list[float], fund: str | None = None
+    embedding: list[float], fund: str | None = None, *, question: str | None = None
 ) -> list[dict[str, Any]]:
     """Return nearest indexed chunks, or an empty list before ingestion setup."""
     telemetry.current_span().set_attribute("retrieval.source_count", 0)
+    telemetry.current_span().set_attribute("retrieval.data_source", "postgresql")
     vector_value = "[" + ",".join(format(value, ".8f") for value in embedding) + "]"
     with engine.connect() as connection:
         tables = (
@@ -211,7 +233,9 @@ def retrieve_sources(
                     """
                 SELECT
                     to_regclass('chatbot.ingestion_state') AS ingestion_state_table,
-                    to_regclass('chatbot.embeddings') AS embeddings_table
+                    to_regclass('chatbot.embeddings') AS embeddings_table,
+                    (SELECT count(*)=2 FROM information_schema.columns WHERE table_schema='chatbot'
+                     AND table_name IN ('embeddings','ingestion_state') AND column_name='metadata') AS native_metadata
                 """
                 )
             )
@@ -224,37 +248,97 @@ def retrieve_sources(
             )
             return []
 
-        rows = connection.execute(
-            text(
-                f"""
-                SELECT
-                    chunks.document_key,
-                    chunks.page,
-                    chunks.excerpt,
-                    to_jsonb(chunks) - 'embedding' - 'excerpt' AS source_metadata
+        target_mode = bool(question and TARGET_QUESTION.search(question))
+        rows = None
+        if tables.get("native_metadata") and question:
+            from app.services import chatbot_native
+
+            rows = chatbot_native.retrieve(
+                connection,
+                vector_value,
+                fund,
+                list(FUND_ALIASES.get(fund, ())),
+                FUND_FILTER_SQL,
+                question,
+            )
+            if rows is not None:
+                target_mode = False
+        if rows is None and target_mode:
+            tickers = sorted(requested_tickers(question))
+            rows = connection.execute(
+                text(f"""
+                SELECT chunks.document_key, chunks.page, chunks.excerpt,
+                       to_jsonb(chunks) - 'embedding' - 'excerpt' AS source_metadata,
+                       row_number() OVER (
+                           PARTITION BY chunks.document_key
+                           ORDER BY chunks.embedding <=> CAST(:embedding AS vector), chunks.chunk_number
+                       ) AS document_rank,
+                       chunks.embedding <=> CAST(:embedding AS vector) AS distance
                 FROM chatbot.embeddings AS chunks
                 JOIN chatbot.ingestion_state AS documents
                   ON documents.document_key = chunks.document_key
                 WHERE documents.processing_status = 'indexed'
                   {FUND_FILTER_SQL}
-                ORDER BY chunks.embedding <=> CAST(:embedding AS vector)
+                  AND chunks.excerpt ~* :target_pattern
+                  AND (NOT :has_tickers OR
+                       UPPER(SPLIT_PART(BTRIM(to_jsonb(chunks)->>'ticker'), ' ', 1)) = ANY(:target_tickers)
+                       OR (NULLIF(BTRIM(to_jsonb(chunks)->>'ticker'), '') IS NULL
+                           AND chunks.document_key ~* :ticker_pattern))
+                ORDER BY document_rank, distance, chunks.document_key, chunks.page
                 LIMIT :limit
-                """
-            ),
-            {
-                "embedding": vector_value,
-                "limit": MAX_SOURCES,
-                "fund": fund,
-                "fund_aliases": list(FUND_ALIASES.get(fund, ())),
-            },
-        ).mappings()
-
+                """),
+                {
+                    "embedding": vector_value,
+                    "fund": fund,
+                    "fund_aliases": list(FUND_ALIASES.get(fund, ())),
+                    "limit": 32,
+                    "has_tickers": bool(tickers),
+                    "target_tickers": tickers,
+                    "ticker_pattern": r"(^|[^A-Za-z0-9])(?:"
+                    + "|".join(re.escape(t) for t in tickers)
+                    + r")([^A-Za-z0-9]|$)"
+                    if tickers
+                    else r"a^",
+                    "target_pattern": r"target[[:space:]]+price|price[[:space:]]+target",
+                },
+            ).mappings()
+        elif rows is None:
+            rows = connection.execute(
+                text(
+                    f"""
+                    SELECT
+                        chunks.document_key,
+                        chunks.page,
+                        chunks.excerpt,
+                        to_jsonb(chunks) - 'embedding' - 'excerpt' AS source_metadata
+                    FROM chatbot.embeddings AS chunks
+                    JOIN chatbot.ingestion_state AS documents
+                      ON documents.document_key = chunks.document_key
+                    WHERE documents.processing_status = 'indexed'
+                      {FUND_FILTER_SQL}
+                    ORDER BY chunks.embedding <=> CAST(:embedding AS vector)
+                    LIMIT :limit
+                    """
+                ),
+                {
+                    "embedding": vector_value,
+                    "limit": MAX_SOURCES,
+                    "fund": fund,
+                    "fund_aliases": list(FUND_ALIASES.get(fund, ())),
+                },
+            ).mappings()
+        if target_mode:
+            rows = list(rows)
         sources = []
         remaining = MAX_CONTEXT_CHARS
         for index, row in enumerate(rows, start=1):
             original = str(row["excerpt"])
             budget = min(MAX_SOURCE_CHARS, remaining)
-            excerpt = _bounded_excerpt(original, budget)
+            excerpt = (
+                original.lstrip("\r\n").rstrip()
+                if target_mode and len(original) <= budget
+                else _bounded_excerpt(original, budget)
+            )
             truncated = excerpt != original.lstrip("\r\n").rstrip()
             if truncated:
                 # Older clients discard `truncated`; keep the warning visible
@@ -294,8 +378,52 @@ def retrieve_sources(
                         source[public_name] = value
                 elif type(value) is int and 0 < value <= 2147483647:
                     source[public_name] = value
+            for field in (
+                "ticker",
+                "filename",
+                "file_type",
+                "researchDate",
+                "documentDate",
+                "document_date",
+                "pageReferenceType",
+            ):
+                value = metadata.get(field)
+                if isinstance(value, str) and len(value) <= 500:
+                    source[field] = value
+            reference = metadata.get("reference")
+            if isinstance(reference, dict) and len(json.dumps(reference)) <= 1000:
+                source["reference"] = reference
+            from app.services.chatbot_native import project
+
+            if project(source, metadata) is False:
+                continue
+            # Legacy Quant records lack a verified original revision. Preserve
+            # their citations without advertising an unavailable download.
+            document_id = source.get("source_id")
+            if isinstance(document_id, str) and re.fullmatch(
+                r"[a-f0-9]{64}", document_id
+            ):
+                source["documentId"] = document_id
+            if row.get("candidate_search_limited"):
+                source["candidateSearchLimited"] = True
             sources.append(source)
             remaining -= len(excerpt)
+        if target_mode and (len(rows) == 32 or len(sources) < len(rows)):
+            for source in sources:
+                source["targetSearchLimited"] = True
+        companies = {
+            subject["company"]
+            for source in sources
+            for subject in source.get("primarySubjects", [])
+            if isinstance(subject, dict) and isinstance(subject.get("company"), str)
+        }
+        if companies:
+            for source in sources:
+                source["entityFacts"] = {
+                    "distinctPrimaryCompanyCount": len(companies),
+                    "companies": sorted(companies),
+                    "scope": "Reviewed primary source companies; repeated aliases/sections do not add companies.",
+                }
         telemetry.current_span().set_attribute("retrieval.source_count", len(sources))
         telemetry.current_span().set_attribute(
             "retrieval.citation_ids", [str(source["citation"]) for source in sources]
@@ -306,9 +434,14 @@ def retrieve_sources(
 def source_contexts(sources: list[dict[str, Any]]) -> list[str]:
     """Exact evidence blocks used by inference and returned for evaluation."""
     return [
-        f"[{item['citation']}] {item['documentKey']} (page {item['page']})\n"
+        f"[{item['citation']}] {item['documentKey']} ({source_reference(item)})\n"
         f"{item['excerpt']}"
         f"\nSource details: {json.dumps({key: value for key, value in item.items() if key != 'excerpt'})}"
+        + (
+            "\nNative evidence rules: count distinct primary entities using entityFacts, not repeated company aliases. Blank extracted units are not missing. Missing retrieved evidence is not proof of absence from the document. Copy literal cell values; do not calculate formulas."
+            if item.get("reference_kind")
+            else ""
+        )
         for item in sources
     ]
 
@@ -436,6 +569,10 @@ def _fund_value_comparison(question: str) -> bool:
 
 @telemetry.traced("chatbot.tool", "TOOL")
 def _execute_tool(name, raw_input, fund=None, *, cache=None):
+    if local_research.configured():
+        raise InvalidToolRequest(
+            "Portfolio database tools are disabled in local research mode"
+        )
     if fund and name == "compare_fund_values":
         raise InvalidToolRequest(
             "Cross-fund comparison conflicts with selector; select All Funds"
@@ -552,12 +689,52 @@ class _AnswerTextGuard:
         return visible
 
 
-def _stream_answer(
+def _stream_answer(question, sources, request_id, fund=None):
+    if is_research_question(question):
+        if research_answer(question, sources) is not None:
+            yield from _generate_answer(question, sources, request_id, fund)
+            return
+        # Research prose is checked before exposure; history is never financial evidence.
+        answer = "".join(_generate_answer(question, sources, request_id, fund))
+        if asserts_fund_purchase(answer):
+            answer = thesis_answer("Why did the fund buy " + question, sources)
+        yield answer
+    else:
+        yield from _generate_answer(question, sources, request_id, fund)
+
+
+def _generate_answer(
     question: str,
     sources: list[dict[str, Any]],
     request_id: str,
     fund: str | None = None,
 ) -> Iterator[str]:
+    if (
+        local_research.configured()
+        and not is_research_question(question)
+        and (
+            re.search(
+                r"\b(?:holdings?|cost basis|trades?|dividends?|portfolio|positions?|fund value)\b",
+                question,
+                re.I,
+            )
+            or _fund_value_comparison(question)
+        )
+    ):
+        yield "This local test uses research documents only. Portfolio holdings, cost basis, trades and dividends require the separate portfolio database and are unavailable in this test mode."
+        return
+    if is_research_question(question):
+        sources = research_sources(question, sources)
+    guarded = research_answer(question, sources)
+    if guarded is not None:
+        yield guarded
+        return
+    if local_research.configured() and not sources:
+        yield "The local research does not provide enough evidence to answer this question. Try naming CELH or APH and the research topic."
+        return
+    if local_research.configured() and not local_research.model_enabled():
+        yield "Live answer generation is disabled for local research. The retrieved sources are available below."
+        return
     model_id = os.getenv("BEDROCK_CHAT_MODEL_ID", "us.amazon.nova-2-lite-v1:0")
     if sources:
         context = "\n\n".join(source_contexts(sources))
@@ -574,7 +751,13 @@ def _stream_answer(
             "text": (
                 "You are the Silver Fund assistant. Use read-only database tools "
                 "for portfolio, holdings, trades, and dividend questions. Financial "
-                "questions remain database questions even without document excerpts. "
+                "questions about holdings, trades and dividends remain database questions even without document excerpts. "
+                "Research theses and analyst target prices require research evidence, not portfolio tools. "
+                "Missing research is not evidence that a ticker is invalid or absent from fund holdings. "
+                "Never claim you checked holdings or tool eligibility without a successful corresponding tool result. "
+                "For every target distinguish analyst/fund view, Street consensus, market price, scenario and historical estimate. "
+                "Preserve conflicting values with their individual dates, horizons and citations; do not select one silently. "
+                "If attribution, dates or evidence are missing, explicitly state that limitation. "
                 "Dividend yield is a percentage, not a cash dividend or dividend per share. "
                 "Never relabel dividends_per_share from get_latest_dividends or get_dividends as yield. "
                 "For a fund's dividend yield over a specified period, use get_portfolio_summary's "
@@ -596,7 +779,7 @@ def _stream_answer(
                 "after the answer. Clearly label generated examples as "
                 "illustrations, not document facts, and keep them internally "
                 "consistent with all stated constraints. Do not infer a manager's "
-                "motives unless the sources state them. Distinguish related "
+                "motives unless the sources state them. An investment thesis or Buy recommendation does not establish that the fund purchased a holding or used the thesis as its purchase rationale. Only an explicit fund decision statement can establish that connection. Distinguish related "
                 "quantities rather than treating them as interchangeable. "
                 "For document questions, answer the requested "
                 "definition or equation first, using the passage that directly "
@@ -615,6 +798,12 @@ def _stream_answer(
             )
         }
     ]
+    if local_research.configured():
+        system.append(
+            {
+                "text": "This is a local research-only test. Answer from the supplied research excerpts and cite their filenames and section references. Portfolio database tools are unavailable. Do not infer holdings or cost basis. For document discovery, identify the matching files and supporting worksheets/slides/blocks. Formulas are source text, not verified financial results."
+            }
+        )
     if fund:
         system.append(
             {
@@ -687,7 +876,7 @@ def _stream_round(
                 )
             },
         ]
-    else:
+    elif not local_research.configured():
         config = CHATBOT_TOOL_CONFIG
         if fund:
             config = {
@@ -856,12 +1045,42 @@ def _sse(event: str, data: dict[str, Any]) -> str:
 
 @telemetry.traced("chatbot.request", "CHAIN")
 def stream_chat_events(
-    question: str, request_id: str, fund: str | None = None
+    question: str,
+    request_id: str,
+    fund: str | None = None,
+    *,
+    context: list[dict] | None = None,
 ) -> Iterator[str]:
     """Yield the public SSE contract; errors are logged and sent safely."""
     telemetry.request_metadata(request_id)
-    yield _sse("meta", {"requestId": request_id})
+    local = local_research.configured() is not None
+    original_question = question
+    resolution = resolve_context(question, context or [], fund)
+    question = resolution.question
+    combined = chatbot_holdings.combined_question(question)
+    holdings = combined or chatbot_holdings.holding_question(question)
+    yield _sse(
+        "meta",
+        {
+            "requestId": request_id,
+            **(
+                {"dataSource": "portfolio_database_and_research"}
+                if combined
+                else {"dataSource": "portfolio_database"}
+                if holdings
+                else ({"dataSource": "local_research"} if local else {})
+            ),
+            **({"intent": "holdings"} if holdings else {}),
+            **({"subjects": resolution.subjects} if resolution.subjects else {}),
+            **({"resolvedQuestion": question} if question != original_question else {}),
+        },
+    )
     try:
+        if resolution.clarification:
+            yield _sse("delta", {"text": resolution.clarification})
+            yield _sse("sources", {"sources": [], "answerContexts": []})
+            yield _sse("done", {})
+            return
         if fund and _fund_value_comparison(question):
             yield _sse(
                 "delta",
@@ -882,6 +1101,18 @@ def stream_chat_events(
             yield _sse("sources", {"sources": [], "answerContexts": []})
             yield _sse("done", {})
             return
+        if holdings:
+            try:
+                response = chatbot_holdings.answer(question, resolution.subjects, fund)
+            except Exception:
+                logger.exception("Holdings lookup failed request_id=%s", request_id)
+                response = "I could not read the portfolio database, so I cannot confirm the fund’s holdings. Please try again when the database connection is available."
+            yield _sse("delta", {"text": response})
+            if not combined or not fund or len(resolution.subjects) != 1:
+                yield _sse("sources", {"sources": [], "answerContexts": []})
+                yield _sse("done", {})
+                return
+            yield _sse("delta", {"text": "\n\n"})
         if _dividend_yield_needs_period(question):
             scope = f" for {fund.replace('_', ' ').title()}" if fund else ""
             yield _sse(
@@ -900,11 +1131,26 @@ def stream_chat_events(
             yield _sse("sources", {"sources": [], "answerContexts": []})
             yield _sse("done", {})
             return
-        sources = (
-            retrieve_sources(embed_question(question), fund)
-            if fund
-            else retrieve_sources(embed_question(question))
-        )
+        if local:
+            sources = local_research.sources(question, fund)
+            telemetry.current_span().set_attribute(
+                "retrieval.source_count", len(sources)
+            )
+            telemetry.current_span().set_attribute(
+                "retrieval.data_source", "local_research"
+            )
+        elif TARGET_QUESTION.search(question):
+            sources = retrieve_sources(
+                embed_question(question), fund, question=question
+            )
+        else:
+            sources = (
+                retrieve_sources(embed_question(question), fund, question=question)
+                if fund
+                else retrieve_sources(embed_question(question), question=question)
+            )
+        if is_research_question(question):
+            sources = research_sources(question, sources)
         answer = (
             _stream_answer(question, sources, request_id, fund)
             if fund

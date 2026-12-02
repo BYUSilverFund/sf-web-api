@@ -1,4 +1,9 @@
-# Local chatbot observability (Phase 2)
+# Local chatbot observability
+
+For optional hosted destinations and current feedback delivery, see
+[Hosted Arize integration](hosted-arize.md). The tracing spans and local content
+redaction documented here are preserved; hosted destinations suppress Q&A capture
+even when the local content flag is enabled.
 
 The live runtime is `sf-web-api`, not the document ingestion/evaluation repository
 `sf-chatbot`. Tracing is optional and disabled by default. No AWS infrastructure
@@ -66,8 +71,9 @@ and SSE event payloads remain unchanged.
 Copy `requestId` from the `meta` SSE event. In Phoenix, select project
 **silverfund-local**, wait a few seconds, and open the `chatbot.request` trace.
 Its metadata `request_id` and span attribute `silverfund.request_id` equal that
-SSE ID. This is the stable answer correlation identifier for future feedback;
-there is no feedback endpoint or rating implementation in this phase.
+SSE ID. This is the stable answer correlation identifier for feedback. The authenticated
+`POST /chat/feedback` route retains reports in local SQLite. Optional native
+annotation delivery uses a server-recorded root-span link; see the hosted guide.
 
 The trace contains:
 
