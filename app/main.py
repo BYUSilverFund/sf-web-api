@@ -53,6 +53,9 @@ class HealthcheckTrustedHostMiddleware(TrustedHostMiddleware):
 
 
 def create_app() -> FastAPI:
+    from app.services.local_research import configured
+
+    configured()
     production = _is_production()
     trusted_hosts = _trusted_hosts()
     if production and not trusted_hosts:
@@ -75,6 +78,14 @@ def create_app() -> FastAPI:
                 "CHAT_MAX_CONCURRENT_REQUESTS", 4
             ),
         ),
+        feedback_limit=RouteLimit(
+            requests_per_minute=_positive_int_env(
+                "CHATBOT_FEEDBACK_REQUESTS_PER_MINUTE", 30
+            ),
+            max_concurrent_requests=_positive_int_env(
+                "CHATBOT_FEEDBACK_MAX_CONCURRENT_REQUESTS", 4
+            ),
+        ),
         export_limit=RouteLimit(
             requests_per_minute=_positive_int_env("EXPORT_REQUESTS_PER_MINUTE", 30),
             max_concurrent_requests=_positive_int_env(
@@ -89,6 +100,7 @@ def create_app() -> FastAPI:
         allow_credentials=True,
         allow_methods=["GET", "POST", "PUT", "DELETE"],
         allow_headers=["Authorization", "Content-Type"],
+        expose_headers=["X-Content-SHA256"],
     )
     if production:
         app.add_middleware(
@@ -123,7 +135,18 @@ def create_app() -> FastAPI:
 
     @app.get("/health", tags=["Health"])
     def health():
-        return {"status": "ok"}
+        status = {"status": "ok"}
+        directory = configured()
+        if directory is not None:
+            import json
+
+            report = json.loads((directory / "ingestion-report.json").read_text())
+            status["chatbot"] = {
+                "dataSource": "local_research",
+                "documents": len(report["processed"]),
+                "fund": "grad",
+            }
+        return status
 
     return app
 

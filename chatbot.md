@@ -126,3 +126,12 @@ Bedrock client using synthetic definition/procedure passages in both orders and
 procedure-only evidence. These offline checks verify prompt construction,
 evidence order, citation labels, and inference configuration. They do not measure
 live model accuracy or prove that a generated answer will follow the instructions.
+
+## Research answer safeguards and feedback
+
+Target-price questions now use literal, attributed evidence tables with conflict
+reporting, and unsupported research questions abstain before model generation.
+The authenticated `/chat/feedback` endpoint supports thumbs-down and flagged
+reports in a separate opt-in local review store. See
+[research quality and feedback](docs/chatbot-research-quality.md) for regression
+commands, the API contract, private review/export workflow and deployment limits.

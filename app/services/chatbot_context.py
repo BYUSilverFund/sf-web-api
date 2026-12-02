@@ -1,0 +1,116 @@
+"""Bounded entity context, never prior answers as financial evidence."""
+
+import re
+from dataclasses import dataclass
+from app.funds import normalize_fund
+from app.services.chatbot_research import purchase_question, requested_tickers
+
+
+# Reviewed names for the current research corpus; other explicit tickers work too.
+ALIASES = {
+    "CELH": ("Celsius Holdings", "Celsius", "celsisus", "celsisu", "celsusi"),
+    "APH": ("Amphenol",),
+    "UBER": ("Uber", "Uber Technologies"),
+    "UNH": ("UnitedHealth", "UnitedHealth Group"),
+    "CPAY": ("Corpay",),
+    "DELL": ("Dell", "Dell Technologies"),
+    "KLAC": ("KLA",),
+    "GAP": ("Gap", "The Gap"),
+    "KNSL": ("Kinsale",),
+    "FLO": ("Flowers Foods",),
+}
+
+
+def subjects(question):
+    found = requested_tickers(question)
+    found -= {"DCF", "WACC", "TSR", "PDF", "PPTX", "XLSX", "EPS", "EBITDA", "IT"}
+    found -= set(
+        "HIGHEST LARGEST BIGGEST TOP VALUES VALUE STOCKS LIST ALL THEM EVERYTHING EVERY ONE REASON REASONS RATIONALE IDEA INVESTMENT WHY DID DO DOES WE YOU ME MY HOLD HOLDS HILD OWN OWNS LOOK AT THE DATABASE DATABSE HAVE HAS WHICH FIND SHOW MAIN VALUATION MODEL PLEASE GIVE TELL OF ITS IT THAT THIS WAS WERE HOW WHEN GRAD QUANT UNDERGRAD BRIGHAM CAPITAL PAPER HOLDINGS HOLDING STOCK RESEARCH THESIS THESis POINTS ABOUT BOUGHT BUY PURCHASED INVESTED".upper().split()
+    )
+    found.update(
+        value.upper()
+        for value in re.findall(r"\$([A-Za-z][A-Za-z0-9.-]{0,19})", question)
+    )
+    for ticker, names in ALIASES.items():
+        for name in names:
+            if re.search(r"(?<!\w)" + re.escape(name) + r"(?!\w)", question, re.I):
+                found.discard(name.upper())
+                found.add(ticker)
+    return sorted(found)[:8]
+
+
+def canonical_fund(value):
+    return (
+        None
+        if value in (None, "all_funds", "All Funds", "All funds")
+        else normalize_fund(value)
+    )
+
+
+@dataclass(frozen=True)
+class Resolution:
+    question: str
+    subjects: list[str]
+    clarification: str | None = None
+    intent: str | None = None
+
+
+def resolve(question, context, fund):
+    if re.fullmatch(
+        r"\s*(?:all(?: of them)?|all of those|every one|everything)[.!?]?\s*",
+        question,
+        re.I,
+    ):
+        recent = [
+            turn
+            for turn in context[-6:]
+            if canonical_fund(turn.get("fund")) == canonical_fund(fund)
+        ]
+        if recent and recent[-1].get("intent") == "holdings":
+            return Resolution("List all holdings", [], intent="holdings")
+        return Resolution(
+            question, [], "All of what? Please specify holdings, trades, or research."
+        )
+    explicit = subjects(question)
+    if explicit:
+        suffix = "; ".join(explicit)
+        resolved = (
+            question
+            if all(
+                re.search(r"(?<!\w)" + re.escape(t) + r"(?!\w)", question, re.I)
+                for t in explicit
+            )
+            else f"{question} ({suffix})"
+        )
+        return Resolution(resolved, explicit)
+    # An unresolved purchase subject must never fall through to broad research
+    # retrieval, where another company can win on generic thesis keywords.
+    if purchase_question(question) and not re.search(
+        r"\b(?:it|that|this company|the company|the stock)\b", question, re.I
+    ):
+        return Resolution(
+            question, [], "Which company do you mean? Please name its ticker."
+        )
+    followup = bool(
+        re.search(
+            r"\b(?:that|it|its|this company|the company|the stock|the model|target prices?|price targets?|thesis|valuation model)\b",
+            question,
+            re.I,
+        )
+    )
+    if not followup or re.search(r"\b(?:all|across|every)\b", question, re.I):
+        return Resolution(question, [])
+    scoped = [
+        turn
+        for turn in context[-6:]
+        if canonical_fund(turn.get("fund")) == canonical_fund(fund)
+    ]
+    previous = scoped[-1].get("subjects", []) if scoped else []
+    if len(previous) == 1:
+        return Resolution(f"{question} ({previous[0]})", list(previous))
+    message = (
+        f"Do you mean {' or '.join(previous)}? Please name the company."
+        if previous
+        else "Which company do you mean? Please name its ticker."
+    )
+    return Resolution(question, [], message)

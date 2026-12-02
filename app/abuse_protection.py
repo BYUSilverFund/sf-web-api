@@ -38,11 +38,16 @@ class AbuseProtectionMiddleware:
         max_request_body_bytes: int,
         chat_limit: RouteLimit,
         export_limit: RouteLimit,
+        feedback_limit: RouteLimit | None = None,
         trust_forwarded_for: bool = True,
     ) -> None:
         self.app = app
         self.max_request_body_bytes = max_request_body_bytes
-        self.limits = {"chat": chat_limit, "export": export_limit}
+        self.limits = {
+            "chat": chat_limit,
+            "export": export_limit,
+            "feedback": feedback_limit or RouteLimit(30, 4),
+        }
         self.trust_forwarded_for = trust_forwarded_for
         self._requests: dict[tuple[str, str], deque[float]] = defaultdict(deque)
         self._rate_lock = asyncio.Lock()
@@ -163,6 +168,8 @@ class AbuseProtectionMiddleware:
 
     @staticmethod
     def _route_group(path: str) -> str | None:
+        if path == "/chat/feedback":
+            return "feedback"
         if path == "/chat/stream":
             return "chat"
         if "/csv" in path:
