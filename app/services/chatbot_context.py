@@ -83,6 +83,19 @@ def resolve(question, context, fund):
             else f"{question} ({suffix})"
         )
         return Resolution(resolved, explicit)
+    # A new name may exist in the source-reviewed catalog without appearing in
+    # this legacy alias list. Defer identity to retrieval, never guess a ticker.
+    named = re.search(r"\b(?:for|about|of)\s+(.+?)[?.!]*$", question, re.I)
+    if (
+        named
+        and not re.search(
+            r"\b(?:it|its|that|this|them|those|the company|the stock)\b", named[1], re.I
+        )
+        and re.search(
+            r"thesis|target price|price target|investment case", question, re.I
+        )
+    ):
+        return Resolution(question, [], intent="research_discovery")
     # An unresolved purchase subject must never fall through to broad research
     # retrieval, where another company can win on generic thesis keywords.
     if purchase_question(question) and not re.search(
