@@ -58,6 +58,7 @@ class TargetClaim:
     reference: str
     supporting_text: str
     author: str
+    scenario: str = "Not supplied"
 
 
 def _content(value):
@@ -147,6 +148,56 @@ def _horizon(raw):
     return f"{number}-month" if re.search(r"mo", raw) else f"{number}-year"
 
 
+def literal_target_cells(source):
+    """Only complete price assertions in cited literal cells, never formula caches.
+
+    Do not join neighboring labels/numbers: row/column semantics require review.
+    """
+    ref = source.get("reference") or {}
+    result = []
+    if not isinstance(ref, dict) or not isinstance(
+        source.get("cellEvidence", []), list
+    ):
+        return result
+    for cell in source.get("cellEvidence", []):
+        if not isinstance(cell, dict):
+            continue
+        value = cell.get("value")
+        address = cell.get("cell", "")
+        if (
+            cell.get("kind") != "literal"
+            or not isinstance(value, str)
+            or value.startswith("=")
+            or len(value) > 2000
+            or cell.get("sheet") != ref.get("worksheet")
+            or not isinstance(address, str)
+            or not re.fullmatch(r"[A-Z]{1,3}[1-9][0-9]*", address)
+        ):
+            continue
+
+        def position(a):
+            m = re.fullmatch(r"([A-Z]{1,3})([1-9][0-9]*)", a)
+            if not m:
+                return None
+            col = 0
+            for letter in m[1]:
+                col = col * 26 + ord(letter) - 64
+            return col, int(m[2])
+
+        point = position(address)
+        cited = False
+        for area in ref.get("cells", []):
+            if not isinstance(area, str):
+                continue
+            bounds = area.split(":")
+            lo, hi = position(bounds[0]), position(bounds[-1])
+            if lo and hi and lo[0] <= point[0] <= hi[0] and lo[1] <= point[1] <= hi[1]:
+                cited = True
+        if cited and TARGET.search(value):
+            result.append((value, address))
+    return result
+
+
 def target_claims(sources, *, company_hint=None):
     claims = []
     for source in sources:
@@ -158,10 +209,12 @@ def target_claims(sources, *, company_hint=None):
         )
         kind = str(kind).lower().lstrip(".")
         reference = source.get("reference") or {}
-        if kind in {"xlsx", "xlsm", "xls"} or (
+        worksheet = kind in {"xlsx", "xlsm", "xls"} or (
             isinstance(reference, dict) and reference.get("worksheet")
-        ):
-            continue  # A formula or spreadsheet cache is not a verified target.
+        )
+        cells = literal_target_cells(source) if worksheet else []
+        if worksheet and not cells:
+            continue
         tickers = {
             item.get("ticker", "").upper()
             for item in source.get("companyEvidence", [])
@@ -170,16 +223,43 @@ def target_claims(sources, *, company_hint=None):
         ticker = source.get("ticker")
         if isinstance(ticker, str) and ticker.strip():
             tickers = {ticker.split()[0].upper()}
-        company = ", ".join(sorted(tickers)) or company_hint or "Not established"
-        text = evidence_text(source.get("excerpt", ""))
+        tickers.update(
+            s.get("company", "")
+            for s in source.get("primarySubjects", [])
+            if isinstance(s, dict) and isinstance(s.get("company"), str)
+        )
+        company = ", ".join(sorted(tickers - {""})) or company_hint or "Not established"
+        ambiguous_company = len(tickers - {""}) > 1
+        text = (
+            "\n".join(value for value, _ in cells)
+            if worksheet
+            else evidence_text(source.get("excerpt", ""))
+        )
         role = "Research target; author not established"
+        scenario = "Not supplied"
         for line in text.splitlines():
             plain = re.sub(r"[*_#]", "", line).strip().rstrip(":")
             heading = HEADINGS.get(plain.lower())
             if heading:
                 role = heading
+                scenario = (
+                    plain.lower().split()[0]
+                    if plain.lower() in {"bull case", "base case", "bear case"}
+                    else "Not supplied"
+                )
                 continue
             for match in TARGET.finditer(plain):
+                if ambiguous_company:
+                    # A sector report's primary subjects do not all own every
+                    # target. Require a single explicit company on this line.
+                    named = {
+                        t
+                        for t in tickers
+                        if re.search(r"(?<!\w)" + re.escape(t) + r"(?!\w)", plain, re.I)
+                    }
+                    if len(named) != 1 or company_hint and company_hint not in named:
+                        continue
+                    company = next(iter(named))
                 suffix_text = plain[match.end() :]
                 if (
                     suffix_text[:1].isalpha()
@@ -221,6 +301,27 @@ def target_claims(sources, *, company_hint=None):
                 elif re.search(r"\b(?:we|our|I)\b", prefix, re.I):
                     local_role = "Document author’s target"
                 horizon = _horizon(match["horizon"])
+                scenario_match = re.search(
+                    r"\b(bull|base|bear)\s+case\b",
+                    clause + re.split(r"[.!?;]", suffix_text, maxsplit=1)[0],
+                    re.I,
+                )
+                claim_scenario = (
+                    scenario_match[1].lower() if scenario_match else scenario
+                )
+                authority = source.get("researchAuthority")
+                if local_role in {
+                    "Research target; author not established",
+                    "Document author’s target",
+                    "Analyst / fund view",
+                }:
+                    if authority == "external":
+                        local_role = "Third-party target"
+                    elif (
+                        authority == "internal"
+                        and local_role != "Research target; author not established"
+                    ):
+                        local_role = "Silver Fund research target"
                 if horizon == "Not supplied":
                     labeled = re.search(
                         r"\((\d+[ -]*(?:years?|yrs?|y|months?|mos?))\)", match[0], re.I
@@ -246,13 +347,23 @@ def target_claims(sources, *, company_hint=None):
                         citation=source["citation"],
                         source=source.get("filename")
                         or source.get("documentKey", "Unknown document"),
-                        reference=source_reference(source),
+                        reference=(
+                            f"worksheet {reference['worksheet']}, cell "
+                            + next(
+                                address
+                                for value, address in cells
+                                if plain in re.sub(r"[*_#]", "", value)
+                            )
+                            if worksheet
+                            else source_reference(source)
+                        ),
                         supporting_text=plain,
                         author=str(
                             source.get("author")
                             or source.get("authors")
                             or "Not supplied"
                         ),
+                        scenario=claim_scenario,
                     )
                 )
     return list(dict.fromkeys(claims))
@@ -279,9 +390,9 @@ def target_answer(sources, *, company_hint=None):
         )
     grouped = defaultdict(set)
     for c in claims:
-        grouped[(c.company, _target_role_group(c.role), c.horizon, c.currency)].add(
-            Decimal(c.amount)
-        )
+        grouped[
+            (c.company, _target_role_group(c.role), c.horizon, c.currency, c.scenario)
+        ].add(Decimal(c.amount))
     conflict = any(len(values) > 1 for values in grouped.values())
     parts = [
         "The retrieved research contains potentially conflicting target values for the same company, role and horizon. "
@@ -292,8 +403,8 @@ def target_answer(sources, *, company_hint=None):
     parts.extend(
         [
             "",
-            "| Company | Target | Role | Horizon | Document date | Source |",
-            "| --- | --- | --- | --- | --- | --- |",
+            "| Company | Target | Role | Horizon | Scenario | Document date | Source |",
+            "| --- | --- | --- | --- | --- | --- | --- |",
         ]
     )
     rows = {}
@@ -304,6 +415,7 @@ def target_answer(sources, *, company_hint=None):
             claim.currency,
             _target_role_group(claim.role),
             claim.horizon,
+            claim.scenario,
         )
         rows.setdefault(key, []).append(claim)
     for group in rows.values():
@@ -324,6 +436,7 @@ def target_answer(sources, *, company_hint=None):
                     f"{c.amount} ({c.currency})",
                     "; ".join(dict.fromkeys(item.role for item in group)),
                     c.horizon,
+                    c.scenario,
                     dates,
                     "; ".join(evidence),
                 )
@@ -381,9 +494,63 @@ def requested_tickers(question):
     return requested - {"OUR", "THE", "MY", "ITS", "YEAR", "YEARS"}
 
 
+def research_subjects(question, sources):
+    """Resolve names from retrieved, reviewed identities rather than a ticker list."""
+    found = set()
+    for source in sources:
+        for subject in source.get("primarySubjects", []):
+            if not isinstance(subject, dict) or not isinstance(
+                subject.get("company"), str
+            ):
+                continue
+            aliases = [
+                subject["company"],
+                subject.get("name", ""),
+                *subject.get("matched_aliases", []),
+            ]
+            if any(
+                isinstance(alias, str)
+                and alias
+                and re.search(r"(?<!\w)" + re.escape(alias) + r"(?!\w)", question, re.I)
+                for alias in aliases
+            ):
+                found.add(subject["company"].upper())
+    return sorted(found)[:8]
+
+
 def research_sources(question, sources):
     """Keep explicit ticker attribution; an incidental peer mention is insufficient."""
     requested = requested_tickers(question)
+    identified = research_subjects(question, sources)
+    if identified:
+        # A name's last word can resemble a ticker to the legacy grammar. Replace
+        # only tokens of a fully matched reviewed alias, never an explicit $ticker.
+        for source in sources:
+            for subject in source.get("primarySubjects", []):
+                if (
+                    not isinstance(subject, dict)
+                    or subject.get("company") not in identified
+                ):
+                    continue
+                for alias in [
+                    subject.get("name", ""),
+                    *subject.get("matched_aliases", []),
+                ]:
+                    if (
+                        isinstance(alias, str)
+                        and alias
+                        and re.search(
+                            r"(?<!\w)" + re.escape(alias) + r"(?!\w)", question, re.I
+                        )
+                    ):
+                        requested -= {
+                            word.upper()
+                            for word in alias.split()
+                            if not re.search(
+                                r"\$" + re.escape(word) + r"\b", question, re.I
+                            )
+                        }
+        requested.update(identified)
     if not requested:
         return sources
     selected = []
@@ -443,9 +610,14 @@ def research_answer(question, sources):
     sources = research_sources(question, sources)
     if TARGET_QUESTION.search(question):
         requested = requested_tickers(question)
-        return target_answer(
+        response = target_answer(
             sources, company_hint=next(iter(requested)) if len(requested) == 1 else None
         )
+        if re.search(r"\bour\b|(?:silver fund|fund)['’]s?", question, re.I) and not any(
+            c.role == "Silver Fund research target" for c in target_claims(sources)
+        ):
+            response += "\n\nSilver Fund ownership of a target is not established by these excerpts. A document author's estimate or an outside analyst target is not automatically the fund's own target."
+        return response
     if model_discovery(question):
         return discovery_answer(sources)
     if not any(evidence_text(s.get("excerpt", "")).strip() for s in sources):
@@ -600,10 +772,31 @@ def _thesis_points(sources):
     return points
 
 
+def requires_internal_thesis(question):
+    return bool(
+        re.search(
+            r"(?:silver fund|fund)['’]s?\s+(?:own\s+)?(?:investment\s+)?thesis|\bour\s+(?:own\s+)?(?:investment\s+)?thesis",
+            question,
+            re.I,
+        )
+    )
+
+
+def thesis_sources(question, sources):
+    own = requires_internal_thesis(question)
+    return [
+        s
+        for s in sources
+        if (not purchase_question(question) or s.get("researchAuthority") != "external")
+        and (not own or s.get("researchAuthority") == "internal")
+    ]
+
+
 def thesis_answer(question, sources):
     from app.services.chatbot_context import subjects
 
-    company = subjects(question)
+    company = research_subjects(question, sources) or subjects(question)
+    sources = thesis_sources(question, sources)
     label = " / ".join(company) if company else "the company"
     purchase = purchase_question(question)
     decisions = []
@@ -656,6 +849,11 @@ def thesis_answer(question, sources):
         )
         lines.append("")
     if points:
+        external = any(s.get("researchAuthority") == "external" for s in sources)
+        if external:
+            lines.append(
+                "The cited excerpts include third-party opinions; they do not establish Silver Fund's own thesis or investment decision."
+            )
         lines.extend([f"The investment thesis for {label} was:", ""])
         lines.extend(
             "- " + point + " " + "".join(f"[{citation}]" for citation in citations)

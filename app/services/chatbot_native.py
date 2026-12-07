@@ -5,6 +5,7 @@ import re
 from sqlalchemy import text
 
 from app.services.native_selection import select
+from app.services.native_selection import intent
 
 
 MAX_CANDIDATES = 400
@@ -48,13 +49,20 @@ def retrieve(connection, embedding, fund, fund_aliases, predicate, question):
             if any(contains(question, a) for a in aliases):
                 requested.add(subject["company"])
     workbook = bool(re.search(r"workbook|spreadsheet|\bmodel\b", question, re.I))
+    mode = intent(question)
+    intent_pattern = {
+        "thesis": r"thes(is|es)|investment case",
+        "target": r"target[[:space:]]+price|price[[:space:]]+target",
+    }.get(mode, r"a^")
     query = text(f"""
        WITH candidates AS (
         SELECT chunks.document_key,chunks.page,chunks.excerpt,
           (to_jsonb(chunks)-'embedding'-'excerpt') || jsonb_build_object('document_metadata',documents.metadata) AS source_metadata,
           chunks.embedding <=> CAST(:embedding AS vector) AS distance,
+          chunks.excerpt ~* :intent_pattern AS intent_match,
           row_number() OVER(PARTITION BY chunks.document_key, chunks.metadata->'reference'->>'worksheet'
-                            ORDER BY chunks.embedding <=> CAST(:embedding AS vector),chunks.chunk_number) AS section_rank
+                            ORDER BY (chunks.excerpt ~* :intent_pattern) DESC,
+                                     chunks.embedding <=> CAST(:embedding AS vector),chunks.chunk_number) AS section_rank
         FROM chatbot.embeddings chunks JOIN chatbot.ingestion_state documents USING(document_key)
         WHERE documents.processing_status='indexed' {predicate}
           AND (NOT :workbook OR chunks.metadata->>'file_type' IN ('xlsx','xlsm'))
@@ -62,7 +70,7 @@ def retrieve(connection, embedding, fund, fund_aliases, predicate, question):
             SELECT 1 FROM jsonb_array_elements(COALESCE(chunks.metadata->'primary_subjects','[]'::jsonb)) subject
             WHERE subject->>'company'=ANY(:companies)))
        ) SELECT * FROM candidates WHERE section_rank<=8
-       ORDER BY section_rank,distance,document_key LIMIT :candidate_limit
+       ORDER BY intent_match DESC,section_rank,distance,document_key LIMIT :candidate_limit
     """)
     rows = list(
         connection.execute(
@@ -75,6 +83,7 @@ def retrieve(connection, embedding, fund, fund_aliases, predicate, question):
                 "has_companies": bool(requested),
                 "companies": sorted(requested),
                 "candidate_limit": MAX_CANDIDATES,
+                "intent_pattern": intent_pattern,
             },
         ).mappings()
     )
@@ -156,6 +165,55 @@ def project(source, metadata):
     subjects = native.get("primary_subjects")
     if isinstance(subjects, list) and len(json.dumps(subjects)) <= 8000:
         source["primarySubjects"] = subjects
+    # Preserve the existing ownership and literal/formula distinction through the
+    # runtime projection; ingestion already records this evidence without caches.
+    if metadata.get("fund") in {
+        "grad",
+        "undergrad",
+        "quant",
+        "brigham_capital",
+        "quant_paper",
+    }:
+        source["fund"] = metadata["fund"]
+    cells = native.get("cell_evidence")
+    if (
+        isinstance(cells, list)
+        and len(cells) <= 256
+        and len(json.dumps(cells)) <= 32000
+    ):
+        from app.services.chatbot_research import TARGET
+
+        # The excerpt already contains general worksheet evidence. Project only
+        # complete literal target assertions here, avoiding duplicate model input.
+        targets = [
+            c
+            for c in cells
+            if isinstance(c, dict)
+            and c.get("kind") == "literal"
+            and isinstance(c.get("value"), str)
+            and len(c["value"]) <= 2000
+            and TARGET.search(c["value"])
+        ]
+        source["cellEvidence"] = []
+        remaining = 4000
+        for cell in targets:
+            size = len(json.dumps(cell))
+            if size <= remaining:
+                source["cellEvidence"].append(cell)
+                remaining -= size
+        if len(targets) > len(source["cellEvidence"]):
+            source["targetSearchLimited"] = True
+    document = metadata.get("document_metadata") or {}
+    for key in (
+        "researchAuthority",
+        "researchDate",
+        "documentDate",
+        "author",
+        "documentType",
+    ):
+        value = document.get(key)
+        if isinstance(value, str) and len(value) <= 200:
+            source[key] = value
     coverage = (metadata.get("document_metadata") or {}).get("coverage")
     if isinstance(coverage, dict):
         states = {

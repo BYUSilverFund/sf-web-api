@@ -730,7 +730,7 @@ def _generate_answer(
         yield guarded
         return
     if local_research.configured() and not sources:
-        yield "The local research does not provide enough evidence to answer this question. Try naming CELH or APH and the research topic."
+        yield "The local research does not provide enough evidence to answer this question. Try naming the company and the research topic."
         return
     if local_research.configured() and not local_research.model_enabled():
         yield "Live answer generation is disabled for local research. The retrieved sources are available below."
@@ -1150,6 +1150,23 @@ def stream_chat_events(
                 else retrieve_sources(embed_question(question), question=question)
             )
         if is_research_question(question):
+            from app.services.chatbot_research import research_subjects
+
+            matched = research_subjects(question, sources)
+            if resolution.intent == "research_discovery" and not matched:
+                yield _sse(
+                    "delta",
+                    {
+                        "text": "I could not match that company to reviewed research in the selected fund. Please name its ticker or provide the research document."
+                    },
+                )
+                yield _sse("sources", {"sources": [], "answerContexts": []})
+                yield _sse("done", {})
+                return
+            if matched and matched != resolution.subjects:
+                # Same-fund retrieval supplies reviewed identities for future
+                # follow-ups. Only subjects, never prior prose, become context.
+                yield _sse("meta", {"requestId": request_id, "subjects": matched})
             sources = research_sources(question, sources)
         answer = (
             _stream_answer(question, sources, request_id, fund)
