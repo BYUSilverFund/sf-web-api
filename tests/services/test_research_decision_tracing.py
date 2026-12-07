@@ -8,6 +8,43 @@ from app import research_diagnostics
 from tests.services.test_research_accuracy import worksheet
 
 
+def test_native_retrieval_records_strategy_counts_and_scores(monkeypatch):
+    from app.services import chatbot_native
+
+    recorded = []
+    monkeypatch.setattr(
+        research_diagnostics, "record", lambda **values: recorded.append(values)
+    )
+    connection = MagicMock()
+    row = {
+        "document_key": "PRIVATE.xlsx",
+        "page": None,
+        "excerpt": "PRIVATE target price $81",
+        "source_metadata": {
+            "chunk_number": 1,
+            "metadata": {
+                "primary_subjects": [{"company": "ZXQ"}],
+                "references": [{"sheet": "Valuation", "state": "visible"}],
+            },
+        },
+        "distance": 0.2,
+    }
+    connection.execute.return_value.mappings.side_effect = [
+        [{"subjects": [{"company": "ZXQ", "name": "Synthetic Company"}]}],
+        [row],
+    ]
+    result = chatbot_native.retrieve(
+        connection, "[1]", "grad", ["grad"], "AND chunks.fund=:fund", "ZXQ target price"
+    )
+    assert len(result) == 1
+    assert recorded[0]["strategy"] == "native_intent_vector"
+    assert recorded[0]["company_filter"] is True
+    assert recorded[1]["candidate_count"] == recorded[1]["selected_count"] == 1
+    assert recorded[1]["helper_count"] == 0
+    assert recorded[1]["score_min"] == pytest.approx(0.8)
+    assert all(value not in str(recorded) for value in ("PRIVATE", "ZXQ", "$81"))
+
+
 def test_diagnostics_rejects_every_private_and_unbounded_field(monkeypatch):
     span = MagicMock()
     monkeypatch.setattr(
