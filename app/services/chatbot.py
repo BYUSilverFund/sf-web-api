@@ -1210,7 +1210,6 @@ def stream_chat_events(
 
             matched = research_subjects(question, sources)
             if resolution.intent == "research_discovery" and not matched:
-                diagnostics.record(outcome="clarification", path="deterministic")
                 yield _sse(
                     "delta",
                     {
@@ -1224,13 +1223,7 @@ def stream_chat_events(
                 # Same-fund retrieval supplies reviewed identities for future
                 # follow-ups. Only subjects, never prior prose, become context.
                 yield _sse("meta", {"requestId": request_id, "subjects": matched})
-            eligible = research_sources(question, sources)
-            if len(eligible) < len(sources):
-                diagnostics.record(
-                    reason="company_mismatch",
-                    rejected_count=len(sources) - len(eligible),
-                )
-            sources = eligible
+            sources = research_sources(question, sources)
         answer = (
             _stream_answer(question, sources, request_id, fund)
             if fund
