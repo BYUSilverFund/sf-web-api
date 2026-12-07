@@ -5,7 +5,8 @@ import re
 from sqlalchemy import text
 
 from app.services.native_selection import select
-from app.services.native_selection import intent
+from app.services.native_selection import helper, intent
+from app import research_diagnostics as diagnostics
 
 
 MAX_CANDIDATES = 400
@@ -54,6 +55,16 @@ def retrieve(connection, embedding, fund, fund_aliases, predicate, question):
         "thesis": r"thes(is|es)|investment case",
         "target": r"target[[:space:]]+price|price[[:space:]]+target",
     }.get(mode, r"a^")
+    diagnostics.record(
+        strategy="native_intent_vector",
+        ranking="intent_visibility_vector_dedup",
+        intent=intent(question),
+        candidate_limit=MAX_CANDIDATES,
+        per_section_limit=8,
+        company_count=len(requested),
+        company_filter=bool(requested),
+        workbook_filter=workbook,
+    )
     query = text(f"""
        WITH candidates AS (
         SELECT chunks.document_key,chunks.page,chunks.excerpt,
@@ -103,6 +114,16 @@ def retrieve(connection, embedding, fund, fund_aliases, predicate, question):
             }
         )
     selected = select(candidates, question, requested, 5)
+    scores = [c["score"] for c in selected]
+    diagnostics.record(
+        candidate_count=len(candidates),
+        selected_count=len(selected),
+        candidate_limited=len(rows) == MAX_CANDIDATES,
+        helper_count=sum(helper(c) for c in candidates),
+        duplicate_count=len(candidates)
+        - len({re.sub(r"\s+", " ", c["text"]).strip() for c in candidates}),
+        **({"score_min": min(scores), "score_max": max(scores)} if scores else {}),
+    )
     result = []
     for candidate in selected:
         row = dict(candidate["row"])

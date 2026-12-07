@@ -223,6 +223,9 @@ def retrieve_sources(
     embedding: list[float], fund: str | None = None, *, question: str | None = None
 ) -> list[dict[str, Any]]:
     """Return nearest indexed chunks, or an empty list before ingestion setup."""
+    from app import research_diagnostics as diagnostics
+
+    diagnostics.record(strategy="legacy_vector", ranking="vector")
     telemetry.current_span().set_attribute("retrieval.source_count", 0)
     telemetry.current_span().set_attribute("retrieval.data_source", "postgresql")
     vector_value = "[" + ",".join(format(value, ".8f") for value in embedding) + "]"
@@ -264,6 +267,7 @@ def retrieve_sources(
             if rows is not None:
                 target_mode = False
         if rows is None and target_mode:
+            diagnostics.record(strategy="legacy_target", candidate_limit=32)
             tickers = sorted(requested_tickers(question))
             rows = connection.execute(
                 text(f"""
@@ -330,6 +334,7 @@ def retrieve_sources(
         if target_mode:
             rows = list(rows)
         sources = []
+        rejected = 0
         remaining = MAX_CONTEXT_CHARS
         for index, row in enumerate(rows, start=1):
             original = str(row["excerpt"])
@@ -349,6 +354,8 @@ def retrieve_sources(
                 if excerpt:
                     excerpt += SOURCE_TRUNCATION_NOTICE
             if not excerpt:
+                rejected += 1
+                diagnostics.record(reason="empty_excerpt")
                 continue
             source = {
                 "citation": index,
@@ -396,6 +403,8 @@ def retrieve_sources(
             from app.services.chatbot_native import project
 
             if project(source, metadata) is False:
+                rejected += 1
+                diagnostics.record(reason="invalid_reference")
                 continue
             # Legacy Quant records lack a verified original revision. Preserve
             # their citations without advertising an unavailable download.
@@ -425,6 +434,7 @@ def retrieve_sources(
                     "scope": "Reviewed primary source companies; repeated aliases/sections do not add companies.",
                 }
         telemetry.current_span().set_attribute("retrieval.source_count", len(sources))
+        diagnostics.record(selected_count=len(sources), rejected_count=rejected)
         telemetry.current_span().set_attribute(
             "retrieval.citation_ids", [str(source["citation"]) for source in sources]
         )
@@ -690,6 +700,8 @@ class _AnswerTextGuard:
 
 
 def _stream_answer(question, sources, request_id, fund=None):
+    from app import research_diagnostics as diagnostics
+
     if is_research_question(question):
         if research_answer(question, sources) is not None:
             yield from _generate_answer(question, sources, request_id, fund)
@@ -698,6 +710,7 @@ def _stream_answer(question, sources, request_id, fund=None):
         answer = "".join(_generate_answer(question, sources, request_id, fund))
         if asserts_fund_purchase(answer):
             answer = thesis_answer("Why did the fund buy " + question, sources)
+            diagnostics.record(outcome="model_rejected", path="deterministic")
         yield answer
     else:
         yield from _generate_answer(question, sources, request_id, fund)
@@ -727,6 +740,38 @@ def _generate_answer(
         sources = research_sources(question, sources)
     guarded = research_answer(question, sources)
     if guarded is not None:
+        from app import research_diagnostics as diagnostics
+        from app.services.chatbot_research import (
+            target_claims,
+            _thesis_points,
+            thesis_question,
+            thesis_sources,
+        )
+
+        if TARGET_QUESTION.search(question):
+            supported = bool(target_claims(sources))
+            reason = (
+                "formula_or_unverified_cells"
+                if sources
+                and all((s.get("reference") or {}).get("worksheet") for s in sources)
+                else "no_literal_target"
+            )
+        elif thesis_question(question):
+            eligible = thesis_sources(question, sources)
+            supported = (
+                bool(_thesis_points(eligible))
+                or "explicitly links a purchase" in guarded
+            )
+            reason = "no_explicit_thesis"
+        else:
+            supported = bool(sources)
+            reason = "no_sources"
+        diagnostics.record(
+            path="deterministic",
+            outcome="guard_answered" if supported else "guard_abstained",
+        )
+        if not supported:
+            diagnostics.record(reason=reason)
         yield guarded
         return
     if local_research.configured() and not sources:
@@ -736,6 +781,9 @@ def _generate_answer(
         yield "Live answer generation is disabled for local research. The retrieved sources are available below."
         return
     model_id = os.getenv("BEDROCK_CHAT_MODEL_ID", "us.amazon.nova-2-lite-v1:0")
+    from app import research_diagnostics as diagnostics
+
+    diagnostics.record(path="model")
     if sources:
         context = "\n\n".join(source_contexts(sources))
         user_text = f"Question:\n{question}\n\nRetrieved excerpts:\n{context}"
@@ -834,6 +882,7 @@ def _generate_answer(
                 ),
             )
         ):
+            diagnostics.record(outcome="model_generated", path="model")
             return
 
 
@@ -1053,6 +1102,9 @@ def stream_chat_events(
 ) -> Iterator[str]:
     """Yield the public SSE contract; errors are logged and sent safely."""
     telemetry.request_metadata(request_id)
+    from app import research_diagnostics as diagnostics
+
+    diagnostics.record(outcome="started")
     local = local_research.configured() is not None
     original_question = question
     resolution = resolve_context(question, context or [], fund)
@@ -1077,11 +1129,13 @@ def stream_chat_events(
     )
     try:
         if resolution.clarification:
+            diagnostics.record(outcome="clarification", path="deterministic")
             yield _sse("delta", {"text": resolution.clarification})
             yield _sse("sources", {"sources": [], "answerContexts": []})
             yield _sse("done", {})
             return
         if fund and _fund_value_comparison(question):
+            diagnostics.record(outcome="scope_rejected", path="deterministic")
             yield _sse(
                 "delta",
                 {
@@ -1092,6 +1146,7 @@ def stream_chat_events(
             yield _sse("done", {})
             return
         if fund and mentioned_funds(question) - {fund}:
+            diagnostics.record(outcome="scope_rejected", path="deterministic")
             yield _sse(
                 "delta",
                 {
@@ -1132,6 +1187,7 @@ def stream_chat_events(
             yield _sse("done", {})
             return
         if local:
+            diagnostics.record(strategy="local")
             sources = local_research.sources(question, fund)
             telemetry.current_span().set_attribute(
                 "retrieval.source_count", len(sources)
@@ -1154,6 +1210,7 @@ def stream_chat_events(
 
             matched = research_subjects(question, sources)
             if resolution.intent == "research_discovery" and not matched:
+                diagnostics.record(outcome="clarification", path="deterministic")
                 yield _sse(
                     "delta",
                     {
@@ -1167,7 +1224,13 @@ def stream_chat_events(
                 # Same-fund retrieval supplies reviewed identities for future
                 # follow-ups. Only subjects, never prior prose, become context.
                 yield _sse("meta", {"requestId": request_id, "subjects": matched})
-            sources = research_sources(question, sources)
+            eligible = research_sources(question, sources)
+            if len(eligible) < len(sources):
+                diagnostics.record(
+                    reason="company_mismatch",
+                    rejected_count=len(sources) - len(eligible),
+                )
+            sources = eligible
         answer = (
             _stream_answer(question, sources, request_id, fund)
             if fund
@@ -1181,6 +1244,7 @@ def stream_chat_events(
         )
         yield _sse("done", {})
     except Exception as error:
+        diagnostics.record(outcome="error")
         telemetry.record_error(error)
         logger.exception("Chat stream failed", extra={"request_id": request_id})
         yield _sse(
