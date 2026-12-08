@@ -202,3 +202,43 @@ optional lookup timestamps. Simply removing score, changing IDs, changing
 projects, or switching clients would be speculative without the annotation
 endpoint's specific reason. Let the existing automatic retries provide the new
 safe hints after a separately approved deployment. Protect the SQLite store first.
+
+## AX categorical label-only payload
+
+The December 8 development logs now report mentions of `label` and `score` in
+Arize's rejection. A read-only configuration check confirms both
+`silverfund_rating` and `silverfund_flag` are CATEGORICAL, with the expected
+label-to-score mappings. This narrows the suspect annotation value but does not
+recover the exact provider sentence or prove that all label-plus-score requests
+are invalid.
+
+The exporter now uses the supported minimal label-only input for those two AX
+configs, for example:
+
+```json
+{"name": "silverfund_rating", "label": "thumbs_down"}
+```
+
+It no longer supplies a redundant numeric score on each categorical AX write.
+`silverfund_context` remains a separate FREEFORM text value; project, granularity,
+server-recorded span/trace association, privacy bounds and 202 acknowledgment
+requirements are unchanged. Phoenix's separate numeric result remains unchanged.
+No new SDK dependency or provider/configuration write is needed.
+
+References: [Arize spans annotate](https://arize.com/docs/api-clients/python/version-8/client-resources/spans)
+shows a label-only AnnotationInput example, and
+[categorical configuration](https://arize.com/docs/api-clients/python/version-8/client-resources/annotation-configs)
+defines discrete labels with optional numeric mappings. The generic documentation
+also shows label-plus-score input. Therefore this is a targeted compatible payload
+simplification supported by the logs, **not a claim that documentation universally
+prohibits the old shape**. Live acceptance still requires ordinary automatic retry
+validation after an approved deployment.
+
+Existing outbox payloads store feedback kind, not a prebuilt provider annotation.
+The serializer change therefore applies to pre-existing pending records without
+rewriting snapshots, IDs, target identity, attempts, leases or backoff. Tests seed
+pre-existing 422 rows and verify the next due attempt uses label-only AX values,
+retains the original span/trace, and preserves snapshots. Do not reset the queue or
+manually resend. Protect SQLite outside the deployment directory before merging
+(dev merges automatically deploy). No live file/configuration changes are made
+by this code change.

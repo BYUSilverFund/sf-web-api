@@ -401,7 +401,10 @@ def send_annotations(destination, data):
                     {
                         "record_id": data["span_id"],
                         "values": [
-                            {"name": name, "label": label, "score": score},
+                            # AX categorical configs already map labels to scores.
+                            # Use the documented label-only input; keep Phoenix's
+                            # independent numeric result in its own branch below.
+                            {"name": name, "label": label},
                             {"name": "silverfund_context", "text": context},
                         ],
                     }
