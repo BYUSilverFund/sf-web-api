@@ -244,14 +244,14 @@ def test_local_atomic_save_and_metadata_only_outbox(hosted, kind):
 
 
 @pytest.mark.parametrize(
-    "kind,score,label",
+    "kind,label",
     [
-        ("thumbs_up", 1, "thumbs_up"),
-        ("thumbs_down", 0, "thumbs_down"),
-        ("flag", 1, "flagged"),
+        ("thumbs_up", "thumbs_up"),
+        ("thumbs_down", "thumbs_down"),
+        ("flag", "flagged"),
     ],
 )
-def test_native_ax_annotation_and_acknowledgment(hosted, mocker, kind, score, label):
+def test_native_ax_annotation_and_acknowledgment(hosted, mocker, kind, label):
     data = payload(kind=kind)
     link(hosted, data)
     save_feedback(data, subject="owner", issuer="issuer")
@@ -275,8 +275,8 @@ def test_native_ax_annotation_and_acknowledgment(hosted, mocker, kind, score, la
     assert record["values"][0] == {
         "name": "silverfund_flag" if kind == "flag" else "silverfund_rating",
         "label": label,
-        "score": score,
     }
+    assert "score" not in record["values"][0]
     context = json.loads(record["values"][1]["text"])
     assert context["request_id"] == data["requestId"]
     assert context["trace_id"] == "a" * 32
@@ -285,8 +285,16 @@ def test_native_ax_annotation_and_acknowledgment(hosted, mocker, kind, score, la
     assert post.call_count == 1
 
 
+@pytest.mark.parametrize(
+    "kind,score,label",
+    [
+        ("thumbs_up", 1, "thumbs_up"),
+        ("thumbs_down", 0, "thumbs_down"),
+        ("flag", 1, "flagged"),
+    ],
+)
 def test_native_phoenix_annotations_have_identifier_and_ack(
-    hosted, monkeypatch, mocker
+    hosted, monkeypatch, mocker, kind, score, label
 ):
     monkeypatch.setenv("CHATBOT_OBSERVABILITY_DESTINATION", "phoenix_cloud")
     monkeypatch.setenv(
@@ -294,7 +302,7 @@ def test_native_phoenix_annotations_have_identifier_and_ack(
     )
     monkeypatch.setenv("PHOENIX_API_KEY", "phoenix-key")
     cfg = config.configured()
-    data = payload(kind="flag")
+    data = payload(kind=kind)
     link(cfg, data)
     result = save_feedback(data, subject="owner", issuer="issuer")
     post = mocker.patch.object(
@@ -309,6 +317,8 @@ def test_native_phoenix_annotations_have_identifier_and_ack(
     assert annotation["identifier"] == result["feedbackId"]
     assert annotation["annotator_kind"] == "HUMAN"
     assert annotation["span_id"] == "b" * 16
+    assert annotation["result"]["score"] == score
+    assert annotation["result"]["label"] == label
 
 
 def test_flag_comments_opt_in_and_redacted(hosted, monkeypatch, mocker):
@@ -1036,3 +1046,50 @@ def test_problem_hints_are_bounded_fixed_vocabulary_even_for_injected_prose():
     assert all(code in delivery._VALIDATION_CODES for _, code in issues)
     assert all(delivery._validation_location(loc) == loc for loc, _ in issues)
     assert "PRIVATE" not in repr(issues) and "SECRET" not in repr(issues)
+
+
+@pytest.mark.parametrize(
+    "kind,label",
+    [("thumbs_up", "thumbs_up"), ("thumbs_down", "thumbs_down"), ("flag", "flagged")],
+)
+def test_preexisting_422_queue_retries_as_label_only_without_rewriting_feedback(
+    hosted, mocker, kind, label
+):
+    data = payload(kind=kind)
+    link(hosted, data, span_id="e" * 16)
+    save_feedback(data, subject="owner", issuer="issuer")
+    # Simulate a pre-upgrade pending record. No queue migration or reset is used.
+    with closing(sqlite3.connect(delivery.storage_path())) as db, db:
+        db.execute(
+            "UPDATE chatbot_feedback_outbox SET attempts=7, last_error='http_422', next_attempt_at=?",
+            (10**10,),
+        )
+    original = rows()[0]
+    snapshots = rows("chatbot_feedback")
+    mocker.patch.object(delivery, "_post", return_value=(202, b""))
+    assert delivery.deliver_due(hosted, now=10**10 - 1) == 0
+    assert delivery._post.call_count == 0
+    assert delivery.deliver_due(hosted, now=10**10) == 1
+    body = delivery._post.call_args.args[2]
+    assert body["project_id"] == hosted.project_id and body["granularity"] == "SPAN"
+    record = body["annotations"][0]
+    assert record["record_id"] == "e" * 16
+    assert record["values"][0] == {
+        "name": "silverfund_flag" if kind == "flag" else "silverfund_rating",
+        "label": label,
+    }
+    assert set(record["values"][1]) == {"name", "text"}
+    assert json.loads(record["values"][1]["text"])["trace_id"] == "a" * 32
+    after = rows()[0]
+    for field in [
+        "feedback_id",
+        "payload_json",
+        "target",
+        "span_id",
+        "next_attempt_at",
+    ]:
+        assert after[field] == original[field]
+    assert after["attempts"] == 8 and after["state"] == "delivered"
+    assert after["last_error"] is None and after["delivered_at"] == 10**10
+    assert rows("chatbot_feedback") == snapshots
+    assert "PRIVATE" not in repr(body) and "synthetic-private-key" not in repr(body)
