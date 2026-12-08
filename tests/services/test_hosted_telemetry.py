@@ -929,3 +929,110 @@ def test_problem_details_422_keeps_retry_and_span_association(hosted, mocker, ca
     assert record["record_id"] == "c" * 16
     assert json.loads(record["values"][1]["text"])["trace_id"] == "a" * 32
     assert rows()[0]["state"] == "delivered"
+
+
+@pytest.mark.parametrize(
+    "detail,expected",
+    [
+        (
+            "included_columns and excluded_columns are mutually exclusive",
+            (("body", "unprocessable_entity"), ("body", "hint_conflicting_fields")),
+        ),
+        (
+            "The 'granularity' field is required and must be a non-empty string.",
+            (("body.granularity", "unprocessable_entity"),),
+        ),
+        (
+            "score is not supported for this annotation config",
+            (
+                ("body", "unprocessable_entity"),
+                ("body", "hint_type"),
+                ("body.annotations[].values[].score", "field_mentioned"),
+            ),
+        ),
+        ("PRIVATE COMMENT synthetic-private-key", (("body", "unprocessable_entity"),)),
+        (None, (("body", "unprocessable_entity"),)),
+    ],
+)
+def test_minimal_live_ax_problem_does_not_require_optional_machine_fields(
+    detail, expected
+):
+    # Arize's read-only list-spans endpoint returned this minimal envelope on
+    # 2026-12-08: no type URI, error_code or structured detail list.
+    raw = json.dumps(
+        {"status": 422, "title": "Unprocessable Entity", "detail": detail}
+    ).encode()
+    assert delivery._validation_issues(raw) == expected
+
+
+@pytest.mark.parametrize(
+    "changes",
+    [{"status": "422"}, {"status": 400}, {"title": "PRIVATE"}, {"status": True}],
+)
+def test_minimal_problem_requires_exact_status_and_stable_title(changes):
+    body = {
+        "status": 422,
+        "title": "Unprocessable Entity",
+        "detail": "PRIVATE",
+        **changes,
+    }
+    assert delivery._validation_issues(json.dumps(body).encode()) == ()
+
+
+def test_minimal_problem_hints_never_echo_values_and_retry_exact_existing_span(
+    hosted, mocker, caplog
+):
+    from io import BytesIO
+
+    data = payload()
+    link(hosted, data, span_id="d" * 16)
+    save_feedback(data, subject="owner", issuer="issuer")
+    original = rows()[0]
+    raw = json.dumps(
+        {
+            "status": 422,
+            "title": "Unprocessable Entity",
+            "detail": "Annotation score is not supported: PRIVATE COMMENT synthetic-private-key 12345",
+        }
+    ).encode()
+    mocker.patch.object(
+        delivery, "build_opener"
+    ).return_value.open.side_effect = HTTPError(
+        "https://api.arize.com/v2/spans/annotate", 422, "PRIVATE", {}, BytesIO(raw)
+    )
+    assert delivery.deliver_due(hosted, now=10**10) == 0
+    failed = rows()[0]
+    for name in ["payload_json", "span_id", "feedback_id", "target"]:
+        assert failed[name] == original[name]
+    assert failed["state"] == "pending" and failed["last_error"] == "http_422"
+    assert failed["next_attempt_at"] == 10**10 + 5
+    assert (
+        "body:unprocessable_entity,body:hint_type,body.annotations[].values[].score:field_mentioned"
+        in caplog.text
+    )
+    for value in [
+        "PRIVATE",
+        "synthetic-private-key",
+        "12345",
+        "d" * 16,
+        data["requestId"],
+    ]:
+        assert value not in caplog.text
+    post = mocker.patch.object(delivery, "_post", return_value=(202, b""))
+    assert delivery.deliver_due(hosted, now=10**10 + 5) == 1
+    assert post.call_args.args[2]["annotations"][0]["record_id"] == "d" * 16
+
+
+def test_problem_hints_are_bounded_fixed_vocabulary_even_for_injected_prose():
+    raw = json.dumps(
+        {
+            "status": 422,
+            "title": "Unprocessable Entity",
+            "detail": "PRIVATE required enum range score text label record_id project_id SECRET",
+        }
+    ).encode()
+    issues = delivery._validation_issues(raw)
+    assert len(issues) <= 4
+    assert all(code in delivery._VALIDATION_CODES for _, code in issues)
+    assert all(delivery._validation_location(loc) == loc for loc, _ in issues)
+    assert "PRIVATE" not in repr(issues) and "SECRET" not in repr(issues)

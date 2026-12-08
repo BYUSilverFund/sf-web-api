@@ -160,6 +160,14 @@ _VALIDATION_CODES = frozenset(
         "MISSING_REQUIRED_FIELD",
         "INVALID_FIELD_VALUE",
         "INVALID_ENUM_VALUE",
+        "field_mentioned",
+        "hint_required",
+        "hint_enum",
+        "hint_range",
+        "hint_type",
+        "hint_not_found",
+        "hint_length",
+        "hint_conflicting_fields",
     }
 )
 _VALIDATION_LOCATION = re.compile(
@@ -225,6 +233,42 @@ def _safe_validation_issues(issues):
     return tuple(safe)
 
 
+# Fixed-vocabulary hints are observations of provider prose, not confirmed causes.
+# Never interpolate any portion of that prose into logs.
+_PROBLEM_FIELDS = {
+    "project_id": "body.project_id",
+    "granularity": "body.granularity",
+    "start_time": "body.start_time",
+    "end_time": "body.end_time",
+    "record_id": "body.annotations[].record_id",
+    "name": "body.annotations[].values[].name",
+    "label": "body.annotations[].values[].label",
+    "score": "body.annotations[].values[].score",
+    "text": "body.annotations[].values[].text",
+}
+_PROBLEM_HINTS = {
+    "hint_required": r"\b(?:required|missing|non-empty)\b",
+    "hint_enum": r"\b(?:enum|allowed values|allowed labels)\b",
+    "hint_range": r"\b(?:range|window|future|exceed.{0,12}days)\b",
+    "hint_type": r"\b(?:wrong type|must be|not supported|incompatible)\b",
+    "hint_not_found": r"\b(?:not found|does not exist|unknown config)\b",
+    "hint_length": r"\b(?:too long|length|characters|size limit)\b",
+    "hint_conflicting_fields": r"\bmutually exclusive\b",
+}
+
+
+def _problem_detail_hints(detail):
+    issues = []
+    for code, pattern in _PROBLEM_HINTS.items():
+        if re.search(pattern, detail, re.IGNORECASE):
+            issues.append(("body", code))
+            break  # Leave room for field mentions in the four-item budget.
+    for field, location in _PROBLEM_FIELDS.items():
+        if re.search(r"(?<![\w])" + field + r"(?![\w])", detail):
+            issues.append((location, "field_mentioned"))
+    return issues
+
+
 def _validation_issues(raw):
     """Never retain messages, inputs, context, response URLs or raw problem details."""
     if not isinstance(raw, bytes) or len(raw) > _MAX_ERROR_BYTES:
@@ -246,7 +290,12 @@ def _validation_issues(raw):
         "INVALID_FIELD_VALUE",
         "INVALID_ENUM_VALUE",
     }:
-        if data.get("type") in (
+        minimal_problem = (
+            type(data.get("status")) is int
+            and data["status"] == 422
+            and data.get("title") == "Unprocessable Entity"
+        )
+        if minimal_problem or data.get("type") in (
             "https://arize.com/docs/ax/rest-reference/errors#validation-error",
             "https://arize.com/docs/ax/rest-reference/errors#unprocessable-entity",
         ):
@@ -263,7 +312,15 @@ def _validation_issues(raw):
             field = _validation_location(match.group(1))
             if field:
                 location = field if field.startswith("body") else "body." + field
-    return ((location, code),)
+    issues = [(location, code)]
+    if (
+        location == "body"
+        and code == "unprocessable_entity"
+        and isinstance(detail, str)
+    ):
+        # Explicitly marked hints: never imply a field was definitively rejected.
+        issues.extend(_problem_detail_hints(detail))
+    return tuple(issues[:_MAX_VALIDATION_ISSUES])
 
 
 class DeliveryError(RuntimeError):

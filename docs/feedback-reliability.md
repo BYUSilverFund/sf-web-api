@@ -168,3 +168,37 @@ and failed export tests use synthetic fixtures/mocked transport, never AX writes
 SQLite backup/WAL guidance follows the [online backup API](https://www.sqlite.org/backup.html)
 and [WAL documentation](https://www.sqlite.org/wal.html). No persistent live backup,
 configuration migration, annotation retry or deployment was performed by this PR.
+
+## Follow-up: actual minimal response observed
+
+On December 8, a deliberately invalid **read-only** `POST /v2/spans` list query
+used both `included_columns` and `excluded_columns`. That documented read query
+was rejected with 422. Only response shape, sizes and allowlisted diagnostics were
+inspected/output; no annotations, private spans or response bodies were logged.
+The actual JSON contained `status`, `title` and a string `detail`, with no `type`,
+`error_code` or structured list. This confirms that optional machine fields cannot
+be required to recognize a provider validation response. It does **not** prove
+that the annotation request has the same conflicting-fields error.
+
+The parser now recognizes exact integer `status=422` plus the stable title
+`Unprocessable Entity`. It preserves the existing explicit field-name extraction.
+For unknown fields in otherwise recognized minimal problems, it emits only a
+fixed semantic-validation code plus a bounded vocabulary of `hint_*` and
+`field_mentioned` signals. These are **hints, not confirmed rejected fields**;
+echoed provider inputs can contain the same words. No arbitrary prose or values
+are interpolated into diagnostic output. Unknown titles/status formats still fail
+closed, and all existing byte/issue limits and retry behavior remain unchanged.
+
+The previous parser returned no diagnostics for that real read-only response.
+The revised parser was verified against another read-only response and emitted
+only `body:unprocessable_entity,body:hint_conflicting_fields`. No annotation
+endpoint was called. No annotation payload correction is justified by this
+read-only query's failure.
+
+The current [SDK annotate implementation](https://arize-client-python.readthedocs.io/en/latest/_modules/arize/spans/client.html)
+constructs the same `AnnotateSpansRequest` envelope our exporter sends. It accepts
+span `record_id`, `SPAN` granularity, named label/score/text values and omitted
+optional lookup timestamps. Simply removing score, changing IDs, changing
+projects, or switching clients would be speculative without the annotation
+endpoint's specific reason. Let the existing automatic retries provide the new
+safe hints after a separately approved deployment. Protect the SQLite store first.
