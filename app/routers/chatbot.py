@@ -22,7 +22,9 @@ from app.services.chatbot import stream_chat_events
 from app.services import local_research
 from app.services.chatbot_feedback import (
     FeedbackConflict,
+    FeedbackNotFound,
     FeedbackUnavailable,
+    remove_rating,
     save_feedback,
 )
 
@@ -177,6 +179,28 @@ def submit_feedback(request: FeedbackRequest, claims: dict = Depends(cognito_aut
         raise HTTPException(
             status_code=503,
             detail="Feedback could not be saved. Please try again later.",
+        ) from exc
+
+
+@router.delete("/feedback/{feedback_id}", summary="Remove your own chatbot rating")
+def remove_feedback(feedback_id: UUID, claims: dict = Depends(cognito_auth)):
+    subject = claims.get("sub")
+    if not isinstance(subject, str) or not subject:
+        raise HTTPException(
+            status_code=403, detail="An authenticated user identity is required"
+        )
+    try:
+        return remove_rating(
+            str(feedback_id),
+            subject=subject,
+            issuer=claims.get("iss") or COGNITO_ISSUER,
+        )
+    except FeedbackNotFound as exc:
+        raise HTTPException(status_code=404, detail="Rating not found") from exc
+    except FeedbackUnavailable as exc:
+        raise HTTPException(
+            status_code=503,
+            detail="Feedback could not be removed. Please try again later.",
         ) from exc
 
 

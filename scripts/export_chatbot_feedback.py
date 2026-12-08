@@ -23,7 +23,8 @@ def main():
         sqlite3.connect(args.db.resolve().as_uri() + "?mode=ro", uri=True)
     ) as connection:
         rows = connection.execute(
-            "SELECT feedback_id, payload_json, created_at, review_status FROM chatbot_feedback ORDER BY created_at, feedback_id"
+            "SELECT feedback_id, payload_json, created_at, review_status FROM chatbot_feedback "
+            "WHERE review_status != 'withdrawn' ORDER BY created_at, feedback_id"
         ).fetchall()
     candidates = []
     for feedback_id, payload, created, status in rows:
