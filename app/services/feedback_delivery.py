@@ -123,8 +123,126 @@ def enqueue(db, payload, feedback_id, reporter):
     )
 
 
+# Provider strings are untrusted, including field names and validation codes.
+_VALIDATION_CODES = frozenset(
+    {
+        "missing",
+        "extra_forbidden",
+        "string_type",
+        "string_too_short",
+        "string_too_long",
+        "string_pattern_mismatch",
+        "literal_error",
+        "enum",
+        "list_type",
+        "dict_type",
+        "model_type",
+        "float_type",
+        "float_parsing",
+        "int_type",
+        "int_parsing",
+        "finite_number",
+        "greater_than",
+        "greater_than_equal",
+        "less_than",
+        "less_than_equal",
+        "too_short",
+        "too_long",
+        "value_error",
+        "type_error",
+        "invalid_type",
+        "invalid_value",
+        "required",
+        "invalid_enum_value",
+        "invalid_format",
+        "invalid_length",
+        "unprocessable_entity",
+    }
+)
+_VALIDATION_LOCATION = re.compile(
+    r"(?:body\.)?(?:project_id|granularity|start_time|end_time|annotations"
+    r"(?:\[\](?:\.(?:record_id|values(?:\[\](?:\.(?:name|label|score|text))?)?))?)?)"
+)
+_MAX_ERROR_BYTES = 8192
+_MAX_VALIDATION_ISSUES = 4
+
+
+def _validation_location(value):
+    """Accept only schema paths; suppress arbitrary keys, indices and identifiers."""
+    if isinstance(value, list) and len(value) <= 9:
+        parts = []
+        for part in value:
+            if type(part) is int and 0 <= part <= 1000:
+                parts.append("[]")
+            elif isinstance(part, str) and part in {
+                "body",
+                "project_id",
+                "granularity",
+                "start_time",
+                "end_time",
+                "annotations",
+                "record_id",
+                "values",
+                "name",
+                "label",
+                "score",
+                "text",
+            }:
+                parts.append(("." if parts else "") + part)
+            else:
+                return None
+        value = "".join(parts)
+    if not isinstance(value, str) or len(value) > 96:
+        return None
+    # Support structured RFC problem extensions using JSON Pointer or dotted paths.
+    value = value.removeprefix("/").replace("/", ".")
+    value = re.sub(
+        r"\[(?:0|[1-9][0-9]{0,2})\]|\.(?:0|[1-9][0-9]{0,2})(?=\.|$)", "[]", value
+    )
+    return value if _VALIDATION_LOCATION.fullmatch(value) else None
+
+
+def _safe_validation_issues(issues):
+    safe = []
+    if not isinstance(issues, (list, tuple)):
+        return ()
+    for issue in issues[:16]:
+        if not isinstance(issue, dict):
+            continue
+        location = _validation_location(
+            issue.get("loc", issue.get("field", issue.get("path")))
+        )
+        code = issue.get("type", issue.get("code"))
+        if location and isinstance(code, str) and code in _VALIDATION_CODES:
+            item = (location, code)
+            if item not in safe:
+                safe.append(item)
+            if len(safe) == _MAX_VALIDATION_ISSUES:
+                break
+    return tuple(safe)
+
+
+def _validation_issues(raw):
+    """Never retain messages, inputs, context, response URLs or raw problem details."""
+    if not isinstance(raw, bytes) or len(raw) > _MAX_ERROR_BYTES:
+        return ()
+    try:
+        data = json.loads(raw)
+    except (ValueError, RecursionError):
+        return ()
+    if not isinstance(data, dict):
+        return ()
+    # FastAPI-style details and structured problem extensions only. RFC 9457's
+    # free-text detail is intentionally not parsed or logged.
+    return _safe_validation_issues(data.get("errors", data.get("detail")))
+
+
 class DeliveryError(RuntimeError):
-    """Safe machine code only, never provider response text or request bodies."""
+    """Machine status plus allowlisted validation locations/codes, never raw text."""
+
+    def __init__(self, code, *, validation=()):
+        super().__init__(code)
+        self.validation = _safe_validation_issues(validation)
 
 
 class _NoRedirect(HTTPRedirectHandler):
@@ -145,10 +263,22 @@ def _post(url, key, body):
         with opener.open(request, timeout=3) as response:
             return response.status, response.read(65537)
     except HTTPError as error:
-        # Discard private provider diagnostics; retain actionable status only.
         code = error.code
-        error.close()
-        raise DeliveryError(f"http_{code}") from None
+        validation = ()
+        try:
+            if code == 422:
+                try:
+                    raw = error.read(_MAX_ERROR_BYTES + 1)
+                    validation = _validation_issues(raw)
+                except Exception:
+                    # Diagnostic failures must not replace the HTTP status/retry.
+                    pass
+        finally:
+            error.close()
+        raise DeliveryError(
+            f"http_{code}",
+            validation=[{"loc": loc, "type": kind} for loc, kind in validation],
+        ) from None
     except Exception:
         raise DeliveryError("transport_error") from None
 
@@ -277,6 +407,7 @@ def deliver_due(destination, *, sender=send_annotations, now=None, limit=10):
                 (clock + 60, token, feedback_id),
             )
         error = None
+        validation = ()
         try:
             sender(destination, json.loads(serialized))
         except DeliveryError as failure:
@@ -288,6 +419,10 @@ def deliver_due(destination, *, sender=send_annotations, now=None, limit=10):
                 )
                 else "delivery_error"
             )
+            if error == "http_422":
+                validation = _safe_validation_issues(
+                    [{"loc": loc, "type": code} for loc, code in failure.validation]
+                )
         except Exception:
             error = "delivery_error"
         with closing(sqlite3.connect(path, timeout=1)) as db, db:
@@ -302,7 +437,15 @@ def deliver_due(destination, *, sender=send_annotations, now=None, limit=10):
                         token,
                     ),
                 )
-                logger.warning("Feedback annotation delivery deferred (%s)", error)
+                if error == "http_422":
+                    logger.warning(
+                        "Feedback annotation delivery deferred (%s); validation=%s",
+                        error,
+                        ",".join(f"{loc}:{code}" for loc, code in validation)
+                        or "unavailable",
+                    )
+                else:
+                    logger.warning("Feedback annotation delivery deferred (%s)", error)
             else:
                 db.execute(
                     "UPDATE chatbot_feedback_outbox SET state='delivered', delivered_at=?, "

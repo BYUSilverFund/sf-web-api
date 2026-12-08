@@ -261,7 +261,16 @@ def test_native_ax_annotation_and_acknowledgment(hosted, mocker, kind, score, la
     assert url == "https://api.arize.com/v2/spans/annotate"
     assert key == "synthetic-private-key"
     assert body["project_id"] == "synthetic-project-id"
+    # Reviewed against Arize v2 spec.yaml on 2026-12-08: optional lookup
+    # timestamps omitted; no Phoenix envelope or client-supplied trace ID.
+    assert set(body) == {"project_id", "granularity", "annotations"}
+    assert body["granularity"] == "SPAN"
+    assert len(body["annotations"]) == 1
     record = body["annotations"][0]
+    assert set(record) == {"record_id", "values"}
+    assert len(record["values"]) == 2
+    assert set(record["values"][1]) == {"name", "text"}
+    assert record["values"][1]["name"] == "silverfund_context"
     assert record["record_id"] == "b" * 16
     assert record["values"][0] == {
         "name": "silverfund_flag" if kind == "flag" else "silverfund_rating",
@@ -628,3 +637,191 @@ def test_operator_synthetic_uses_only_synthetic_trace_and_local_report(
     assert "does not confirm hosted delivery" in output
     assert "synthetic-private-key" not in output
     post.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "details,expected",
+    [
+        (
+            {
+                "detail": [
+                    {
+                        "loc": ["body", "annotations", 0, "values", 1, "label"],
+                        "type": "string_type",
+                    }
+                ]
+            },
+            (("body.annotations[].values[].label", "string_type"),),
+        ),
+        (
+            {"errors": [{"field": "/annotations/0/record_id", "code": "required"}]},
+            (("annotations[].record_id", "required"),),
+        ),
+        (
+            {
+                "errors": [
+                    {"path": "annotations[0].values[1].score", "code": "invalid_type"}
+                ]
+            },
+            (("annotations[].values[].score", "invalid_type"),),
+        ),
+        ({"title": "PRIVATE", "status": 422, "detail": "PRIVATE COMMENT"}, ()),
+    ],
+)
+def test_422_extracts_only_known_locations_and_codes(details, expected):
+    assert delivery._validation_issues(json.dumps(details).encode()) == expected
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        b"PRIVATE non-JSON body",
+        b"[1,2,3]",
+        b'"PRIVATE COMMENT"',
+        b'{"detail": "PRIVATE QUESTION"}',
+        b"[" * 2000,
+        b" " * 8193,
+        json.dumps(
+            {
+                "errors": [
+                    {"loc": ["body", "PRIVATE COMMENT"], "type": "missing"},
+                    {"loc": ["body", "label"], "type": "PRIVATE KEY"},
+                    {"field": "annotations[0].values[0].PRIVATE", "code": "missing"},
+                    {
+                        "loc": ["body", "annotations", True, "record_id"],
+                        "type": "missing",
+                    },
+                    {
+                        "loc": ["body", "annotations", -1, "record_id"],
+                        "type": "missing",
+                    },
+                ]
+            }
+        ).encode(),
+    ],
+)
+def test_422_unknown_or_malformed_diagnostics_are_suppressed(raw):
+    assert delivery._validation_issues(raw) == ()
+
+
+def test_422_diagnostics_are_bounded_and_deduplicated():
+    issues = [
+        {"loc": ["body", name], "type": "missing"}
+        for name in [
+            "project_id",
+            "project_id",
+            "granularity",
+            "start_time",
+            "end_time",
+            "annotations",
+        ]
+    ]
+    safe = delivery._validation_issues(json.dumps({"errors": issues * 100}).encode())
+    assert safe == ()  # Oversized documents are not partially trusted.
+    safe = delivery._validation_issues(json.dumps({"errors": issues}).encode())
+    assert len(safe) == 4 and len(set(safe)) == 4
+
+
+def test_422_transport_and_retry_preserve_feedback_and_private_content(
+    hosted, mocker, caplog
+):
+    from io import BytesIO
+
+    data = payload()
+    link(hosted, data)
+    save_feedback(data, subject="owner", issuer="issuer")
+    original = rows()[0]
+    stored = rows("chatbot_feedback")
+    private = "PRIVATE COMMENT synthetic-private-key PRIVATE ANSWER"
+    raw = json.dumps(
+        {
+            "detail": [
+                {
+                    "loc": ["body", "annotations", 0, "values", 1, "text"],
+                    "type": "string_too_long",
+                    "msg": private,
+                    "input": private,
+                    "ctx": {"private": private},
+                    "url": private,
+                },
+                {"loc": ["body", private], "type": "missing"},
+                {"loc": ["body", "project_id"], "type": private},
+            ],
+            "title": private,
+            "instance": private,
+        }
+    ).encode()
+    stream = BytesIO(raw)
+    error = HTTPError(
+        "https://api.arize.com/v2/spans/annotate", 422, private, {}, stream
+    )
+    opener = mocker.patch.object(delivery, "build_opener").return_value
+    opener.open.side_effect = error
+    assert delivery.deliver_due(hosted, now=10**10) == 0
+    assert stream.closed
+    failed = rows()[0]
+    assert failed["state"] == "pending" and failed["last_error"] == "http_422"
+    assert failed["attempts"] == 1 and failed["next_attempt_at"] == 10**10 + 5
+    assert failed["lease_token"] is None and failed["lease_until"] == 0
+    for key in ["feedback_id", "target", "span_id", "payload_json"]:
+        assert failed[key] == original[key]
+    assert rows("chatbot_feedback") == stored
+    assert "validation=body.annotations[].values[].text:string_too_long" in caplog.text
+    for value in ["PRIVATE", "synthetic-private-key", data["requestId"], "b" * 16]:
+        assert value not in caplog.text
+    # Existing automatic backoff and acknowledgment still work without requeue/reset.
+    assert delivery.deliver_due(hosted, now=10**10 + 4) == 0
+    post = mocker.patch.object(delivery, "_post", return_value=(202, b""))
+    assert delivery.deliver_due(hosted, now=10**10 + 5) == 1
+    assert rows()[0]["attempts"] == 2 and rows()[0]["state"] == "delivered"
+    post.assert_called_once()
+
+
+@pytest.mark.parametrize("status", [400, 401, 403, 404, 422, 500])
+def test_http_error_body_reads_are_bounded_and_only_for_422(hosted, mocker, status):
+    stream = Mock()
+    stream.read.return_value = b"PRIVATE" * 2000
+    error = HTTPError(
+        "https://api.arize.com/v2/spans/annotate", status, "PRIVATE", {}, stream
+    )
+    mocker.patch.object(delivery, "build_opener").return_value.open.side_effect = error
+    with pytest.raises(delivery.DeliveryError) as caught:
+        delivery._post("https://api.arize.com/v2/spans/annotate", "secret", {})
+    assert str(caught.value) == f"http_{status}" and caught.value.validation == ()
+    if status == 422:
+        stream.read.assert_called_once_with(8193)
+    else:
+        stream.read.assert_not_called()
+    stream.close.assert_called_once()
+
+
+def test_422_failed_diagnostic_read_keeps_status(hosted, mocker):
+    stream = Mock()
+    stream.read.side_effect = OSError("PRIVATE")
+    error = HTTPError(
+        "https://api.arize.com/v2/spans/annotate", 422, "PRIVATE", {}, stream
+    )
+    mocker.patch.object(delivery, "build_opener").return_value.open.side_effect = error
+    with pytest.raises(delivery.DeliveryError, match="http_422") as caught:
+        delivery._post("https://api.arize.com/v2/spans/annotate", "secret", {})
+    assert caught.value.validation == ()
+    stream.close.assert_called_once()
+
+
+def test_422_problem_details_without_safe_fields_do_not_echo_text(
+    hosted, mocker, caplog
+):
+    data = payload()
+    link(hosted, data)
+    save_feedback(data, subject="owner", issuer="issuer")
+    error = delivery.DeliveryError(
+        "http_422",
+        validation=[
+            {"loc": "body.project_id", "type": "PRIVATE"},
+            {"loc": "PRIVATE", "type": "missing"},
+        ],
+    )
+    sender = Mock(side_effect=error)
+    assert delivery.deliver_due(hosted, sender=sender) == 0
+    assert "http_422); validation=unavailable" in caplog.text
+    assert "PRIVATE" not in caplog.text

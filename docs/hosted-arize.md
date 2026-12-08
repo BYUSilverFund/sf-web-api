@@ -277,3 +277,55 @@ Validation for this preparation: the full API suite passed **475 tests**, with
 files, and diff whitespace checks passed. All hosted transports were mocked;
 there is no claim of live provider ingestion, annotation entitlement or dashboard
 verification. Existing unrelated working-tree changes were preserved.
+
+## HTTP 422 validation diagnostics (December 8, 2026)
+
+The development audit established that saving, queueing and server-owned span
+correlation succeeded, but AX rejected the annotation POST with HTTP 422. The
+specific rejected field was not retained by the previous exporter. No payload
+change is justified from that status alone.
+
+The payload was compared with the current public
+[Arize v2 schema](https://api.arize.com/v2/spec.yaml):
+
+| Field | Exporter contract |
+| --- | --- |
+| Envelope | `project_id`, `granularity`, `annotations`; no Phoenix `data` wrapper |
+| `record_id` | Server-recorded 16-character hexadecimal span ID, not trace/request ID |
+| `granularity` | `SPAN`, a supported enum value |
+| `values` | Array containing named rating/flag and context values |
+| Rating | `silverfund_rating`, `thumbs_up`/1 or `thumbs_down`/0 |
+| Flag | `silverfund_flag`, `flagged`/1 |
+| Context | `silverfund_context` with a bounded text value |
+| Timestamps | Optional `start_time`/`end_time` omitted; provider lookup defaults apply |
+
+The current schema permits the exported structure. This does not prove that a
+particular request passes all server-side validation. No annotation was sent to
+verify acceptance, and the root cause of the original 422 remains unverified.
+
+On HTTP 422 the exporter now reads at most 8,193 bytes and accepts diagnostics
+only from a JSON document of at most 8,192 bytes. It retains at most four distinct
+allowlisted schema field locations and validation codes from structured `errors`
+or `detail` lists. Numeric array indices become `[]`. Arbitrary field names,
+unknown codes, messages, inputs, context, URLs, title, instance, credentials and
+response bodies are never logged. Diagnostic parsing failures retain the original
+HTTP status and retry behavior. Other HTTP error bodies are not read.
+
+Example safe application log:
+
+```text
+Feedback annotation delivery deferred (http_422); validation=body.annotations[].values[].label:literal_error
+```
+
+The outbox `last_error` remains `http_422` for compatibility; diagnostic field/code
+pairs are in application logs only. Existing feedback, target pinning, leases,
+FIFO ordering and automatic backoff are unchanged. No migration or queue reset is
+needed. Do not manually replay feedback to obtain diagnostics.
+
+Arize's documented RFC 9457 Problem Details schema may contain only human-readable
+`detail`, with no structured field/code list. In that case, malformed JSON,
+oversized responses, or unknown diagnostic shapes, the log reports
+`validation=unavailable`. Free text is deliberately not echoed or interpreted.
+If no structured diagnostics arrive on an ordinary automatic retry, obtain the
+specific validation reason through the provider's support process; do not guess a
+payload fix or relax the privacy allowlists.
