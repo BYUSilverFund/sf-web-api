@@ -825,3 +825,107 @@ def test_422_problem_details_without_safe_fields_do_not_echo_text(
     assert delivery.deliver_due(hosted, sender=sender) == 0
     assert "http_422); validation=unavailable" in caplog.text
     assert "PRIVATE" not in caplog.text
+
+
+@pytest.mark.parametrize(
+    "body,expected",
+    [
+        (
+            {
+                "error_code": "MISSING_REQUIRED_FIELD",
+                "detail": "The 'name' field is required and must be a non-empty string.",
+            },
+            (("body", "MISSING_REQUIRED_FIELD"),),
+        ),
+        (
+            {
+                "error_code": "INVALID_FIELD_VALUE",
+                "detail": "The 'annotations[0].values[1].text' field contains PRIVATE CONTENT",
+            },
+            (("body.annotations[].values[].text", "INVALID_FIELD_VALUE"),),
+        ),
+        (
+            {
+                "error_code": "INVALID_ENUM_VALUE",
+                "detail": "The 'granularity' field has invalid value PRIVATE",
+            },
+            (("body.granularity", "INVALID_ENUM_VALUE"),),
+        ),
+        (
+            {
+                "error_code": "MISSING_REQUIRED_FIELD",
+                "detail": "The 'project_id' field is required.",
+            },
+            (("body.project_id", "MISSING_REQUIRED_FIELD"),),
+        ),
+        (
+            {"error_code": "INVALID_FIELD_VALUE", "detail": "PRIVATE QUESTION"},
+            (("body", "INVALID_FIELD_VALUE"),),
+        ),
+        (
+            {
+                "error_code": "PRIVATE KEY",
+                "type": "https://arize.com/docs/ax/rest-reference/errors#validation-error",
+            },
+            (("body", "unprocessable_entity"),),
+        ),
+        ({"error_code": ["PRIVATE"], "detail": "PRIVATE"}, ()),
+        ({"type": ["PRIVATE"]}, ()),
+        (
+            {"type": "https://private.invalid/#validation-error", "detail": "PRIVATE"},
+            (),
+        ),
+        (
+            {
+                "error_code": "INVALID_FIELD_VALUE",
+                "detail": "The 'PRIVATE COMMENT' field is invalid",
+            },
+            (("body", "INVALID_FIELD_VALUE"),),
+        ),
+    ],
+)
+def test_ax_problem_details_allowlists_reason_and_optional_field(body, expected):
+    assert delivery._validation_issues(json.dumps(body).encode()) == expected
+
+
+def test_problem_details_422_keeps_retry_and_span_association(hosted, mocker, caplog):
+    from io import BytesIO
+
+    data = payload()
+    link(hosted, data, span_id="c" * 16)
+    save_feedback(data, subject="owner", issuer="issuer")
+    before = rows()[0]
+    raw = json.dumps(
+        {
+            "status": 422,
+            "title": "PRIVATE QUESTION",
+            "instance": "PRIVATE KEY",
+            "type": "https://arize.com/docs/ax/rest-reference/errors#validation-error",
+            "error_code": "INVALID_FIELD_VALUE",
+            "detail": "The 'annotations[0].values[1].text' field contains PRIVATE COMMENT synthetic-private-key",
+        }
+    ).encode()
+    opener = mocker.patch.object(delivery, "build_opener").return_value
+    opener.open.side_effect = HTTPError(
+        "https://api.arize.com/v2/spans/annotate", 422, "PRIVATE", {}, BytesIO(raw)
+    )
+    assert delivery.deliver_due(hosted, now=10**10) == 0
+    after = rows()[0]
+    assert after["state"] == "pending" and after["last_error"] == "http_422"
+    assert after["next_attempt_at"] == 10**10 + 5
+    for name in ["feedback_id", "payload_json", "target", "span_id"]:
+        assert after[name] == before[name]
+    assert (
+        "validation=body.annotations[].values[].text:INVALID_FIELD_VALUE" in caplog.text
+    )
+    for private in ["PRIVATE", "synthetic-private-key", data["requestId"], "c" * 16]:
+        assert private not in caplog.text
+    post = mocker.patch.object(delivery, "_post", return_value=(202, b""))
+    assert delivery.deliver_due(hosted, now=10**10 + 5) == 1
+    body = post.call_args.args[2]
+    assert body["project_id"] == hosted.project_id
+    assert body["granularity"] == "SPAN"
+    record = body["annotations"][0]
+    assert record["record_id"] == "c" * 16
+    assert json.loads(record["values"][1]["text"])["trace_id"] == "a" * 32
+    assert rows()[0]["state"] == "delivered"

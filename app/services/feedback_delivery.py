@@ -157,11 +157,14 @@ _VALIDATION_CODES = frozenset(
         "invalid_format",
         "invalid_length",
         "unprocessable_entity",
+        "MISSING_REQUIRED_FIELD",
+        "INVALID_FIELD_VALUE",
+        "INVALID_ENUM_VALUE",
     }
 )
 _VALIDATION_LOCATION = re.compile(
-    r"(?:body\.)?(?:project_id|granularity|start_time|end_time|annotations"
-    r"(?:\[\](?:\.(?:record_id|values(?:\[\](?:\.(?:name|label|score|text))?)?))?)?)"
+    r"(?:body|(?:body\.)?(?:project_id|granularity|start_time|end_time|annotations"
+    r"(?:\[\](?:\.(?:record_id|values(?:\[\](?:\.(?:name|label|score|text))?)?))?)?))"
 )
 _MAX_ERROR_BYTES = 8192
 _MAX_VALIDATION_ISSUES = 4
@@ -232,9 +235,35 @@ def _validation_issues(raw):
         return ()
     if not isinstance(data, dict):
         return ()
-    # FastAPI-style details and structured problem extensions only. RFC 9457's
-    # free-text detail is intentionally not parsed or logged.
-    return _safe_validation_issues(data.get("errors", data.get("detail")))
+    structured = _safe_validation_issues(data.get("errors", data.get("detail")))
+    if structured:
+        return structured
+    # AX documents RFC 9457 with a top-level machine error_code, rather than
+    # FastAPI's detail list. Never echo its title/detail/instance/type strings.
+    code = data.get("error_code")
+    if not isinstance(code, str) or code not in {
+        "MISSING_REQUIRED_FIELD",
+        "INVALID_FIELD_VALUE",
+        "INVALID_ENUM_VALUE",
+    }:
+        if data.get("type") in (
+            "https://arize.com/docs/ax/rest-reference/errors#validation-error",
+            "https://arize.com/docs/ax/rest-reference/errors#unprocessable-entity",
+        ):
+            code = "unprocessable_entity"
+        else:
+            return ()
+    location = "body"  # A known reason does not imply a known rejected field.
+    detail = data.get("detail")
+    if isinstance(detail, str):
+        # Only the documented explicit field-name template. Capture no values or
+        # prose, and require the field to pass the existing schema-path allowlist.
+        match = re.match(r"The ['\"]([^'\"]{1,96})['\"] field\b", detail)
+        if match:
+            field = _validation_location(match.group(1))
+            if field:
+                location = field if field.startswith("body") else "body." + field
+    return ((location, code),)
 
 
 class DeliveryError(RuntimeError):
