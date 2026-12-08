@@ -329,3 +329,8 @@ oversized responses, or unknown diagnostic shapes, the log reports
 If no structured diagnostics arrive on an ordinary automatic retry, obtain the
 specific validation reason through the provider's support process; do not guess a
 payload fix or relax the privacy allowlists.
+
+The follow-up [feedback reliability plan](feedback-reliability.md) adds recognition
+of AX's documented top-level 422 `error_code` and strict field-name templates,
+and describes verified online backups and an approval-gated storage migration.
+It does not change live storage, reset queues or deploy the diagnostics.
