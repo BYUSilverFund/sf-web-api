@@ -168,7 +168,7 @@ class AbuseProtectionMiddleware:
 
     @staticmethod
     def _route_group(path: str) -> str | None:
-        if path == "/chat/feedback":
+        if path == "/chat/feedback" or path.startswith("/chat/feedback/"):
             return "feedback"
         if path == "/chat/stream":
             return "chat"

@@ -13,7 +13,7 @@ from pathlib import Path
 import sqlite3
 from uuid import uuid4
 
-from app.services.feedback_delivery import enqueue, reporter_key
+from app.services.feedback_delivery import enqueue, reporter_key, schemas
 
 
 class FeedbackUnavailable(RuntimeError):
@@ -21,6 +21,10 @@ class FeedbackUnavailable(RuntimeError):
 
 
 class FeedbackConflict(ValueError):
+    pass
+
+
+class FeedbackNotFound(LookupError):
     pass
 
 
@@ -110,4 +114,41 @@ def save_feedback(payload, *, subject, issuer):
             }
     except (sqlite3.Error, OSError) as exc:
         # Do not log private questions, answers, paths, tokens or DB errors.
+        raise FeedbackUnavailable("Feedback storage is unavailable") from exc
+
+
+def remove_rating(feedback_id, *, subject, issuer):
+    """Withdraw only the caller's rating, retaining the original audit snapshot.
+
+    Flags are independent. Repeated withdrawals are idempotent. Already exported
+    annotations remain historical records; pending exports are cancelled locally.
+    """
+    configured = os.getenv("CHATBOT_FEEDBACK_DB_PATH", "")
+    path = Path(configured)
+    if not configured or not path.is_absolute():
+        raise FeedbackUnavailable("Feedback storage is not configured")
+    if not path.is_file():
+        raise FeedbackNotFound("Rating not found")
+    try:
+        with closing(sqlite3.connect(path, timeout=5)) as connection, connection:
+            connection.execute("BEGIN IMMEDIATE")
+            row = connection.execute(
+                "SELECT kind, review_status FROM chatbot_feedback "
+                "WHERE feedback_id=? AND reporter_key=?",
+                (feedback_id, reporter_key(subject, issuer)),
+            ).fetchone()
+            if row is None or row[0] not in {"thumbs_up", "thumbs_down"}:
+                raise FeedbackNotFound("Rating not found")
+            connection.execute(
+                "UPDATE chatbot_feedback SET review_status='withdrawn' WHERE feedback_id=?",
+                (feedback_id,),
+            )
+            schemas(connection)
+            connection.execute(
+                "UPDATE chatbot_feedback_outbox SET state='cancelled', lease_token=NULL, lease_until=0 "
+                "WHERE feedback_id=? AND state='pending'",
+                (feedback_id,),
+            )
+        return {"feedbackId": feedback_id, "status": "removed"}
+    except (sqlite3.Error, OSError) as exc:
         raise FeedbackUnavailable("Feedback storage is unavailable") from exc
