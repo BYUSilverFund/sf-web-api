@@ -152,3 +152,20 @@ def test_direct_answers_and_illustration_guidance_reach_model(
     assert question in text
     assert (excerpt in text) is has_evidence
     assert sources == original
+
+
+def test_general_finance_and_latex_policy_keeps_document_and_database_boundaries(
+    offline_client,
+):
+    list(chatbot._stream_answer("Explain the standard Sharpe ratio", [], "offline"))
+    prompt = _prompt(offline_client)
+    assert "explicitly label it general finance knowledge" in prompt
+    assert "Unrelated excerpts must not cause an educational refusal" in prompt
+    assert "Do not attribute general knowledge to fund documents" in prompt
+    assert (
+        "actual portfolio measurements still require their corresponding evidence"
+        in prompt
+    )
+    assert r"\[...\] display delimiters" in prompt
+    assert r"\(...\) inline delimiters" in prompt
+    assert "outside code fences/backticks" in prompt
