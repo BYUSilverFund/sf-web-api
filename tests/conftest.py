@@ -3,17 +3,52 @@ Shared test configuration and fixtures.
 """
 
 from datetime import date, timedelta
+import os
 
 import polars as pl
 import pytest
 from fastapi.testclient import TestClient
 
-from app.main import app
+# Run before test-module imports: app.db otherwise loads the developer .env with
+# override=True, before an autouse fixture can protect configuration diagnostics.
+os.environ["PYTHON_DOTENV_DISABLED"] = "1"
+for _name in tuple(os.environ):
+    if _name.startswith(
+        (
+            "ARIZE_",
+            "PHOENIX_",
+            "OTEL_",
+            "CHATBOT_OBSERVABILITY_",
+            "CHATBOT_HOSTED_",
+            "CHATBOT_FEEDBACK_",
+            "CHATBOT_TRACE_CONTENT_",
+            "CHATBOT_LOCAL_RESEARCH_",
+        )
+    ):
+        os.environ.pop(_name)
+os.environ.update(
+    APP_ENVIRONMENT="test",
+    AWS_EC2_METADATA_DISABLED="true",
+    AWS_ACCESS_KEY_ID="testing",
+    AWS_SECRET_ACCESS_KEY="testing",
+    AWS_SESSION_TOKEN="testing",
+    COGNITO_REGION="us-east-1",
+    COGNITO_USER_POOL_ID="us-east-1_test123",
+    COGNITO_APP_CLIENT_ID="test-app-client-id",
+    DB_USER="test_user",
+    DB_PASSWORD="test_password",
+    DB_ENDPOINT="localhost",
+    DB_PORT="5432",
+    DB_NAME="test_db",
+    CORS_ACCESS_LIST_CSV="http://localhost:3000,http://localhost:8080",
+)
 
 
 @pytest.fixture
 def test_client():
     """Create a test client for FastAPI."""
+    from app.main import app
+
     return TestClient(app)
 
 

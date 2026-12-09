@@ -255,6 +255,74 @@ Cognito configuration. Hosted pending reports remain on disk; they are not sent
 to local Phoenix. To stop all tracing, set `CHATBOT_OBSERVABILITY_ENABLED=false`
 or destination `disabled`. Existing reports, traces and local volumes are retained.
 
+## Reading root-only traces and private feedback
+
+Scope/clarification guards and direct holdings responses can legitimately skip
+retrieval and generation. A research guard after PostgreSQL retrieval retains
+embedding/retrieval spans but skips generation. Local-file retrieval emits a
+`chatbot.retrieval` child with the same request trace ID, its request span as
+parent, and only source count/data-source metadata. Questions, research excerpts,
+document paths and exceptions are not attached to that span.
+
+Early returns record terminal outcomes instead of leaving
+`research.outcome=started`. Additional allowlisted reasons are `period_required`,
+`holdings_unavailable`, `portfolio_unavailable` and `model_disabled`; an empty
+local result uses `no_sources`. `research.path=model` means a generation path was
+entered, including `model_rejected` when a generated response was replaced by a
+guarded fallback. It does not mean the model answer was shown or verified.
+PostgreSQL retrieval, trace IDs, context activation and hosted transport are
+unchanged. Use a full trace and its parent IDs to distinguish absent work from
+a span-list filter; root rows alone do not establish missing children.
+
+Flag explanations are accepted by the authenticated API and retained verbatim
+in private SQLite `payload_json` (up to 2,000 characters, file mode `0600`). Hosted
+annotations use a separate metadata allowlist and omit comments by default at
+both enqueue and send time. Keep `CHATBOT_FEEDBACK_EXPORT_COMMENTS_ENABLED` off.
+The admin review dashboard should read the durable application store through an
+admin-authorized API with audit logging and backups. The private review exporter
+is an operator tool, not an admin authorization boundary. These tracing changes
+do not alter feedback persistence, pending outbox entries or annotation payloads.
+
+## Credential handling and test isolation
+
+Never print keys, environment dumps, request headers or raw provider errors to
+investigate a credential exposure. Inspect key references by variable name and
+scan suspected files/logs in memory, reporting only presence and location. A key
+shown in test failure output is exposed even if it never entered Git. Review
+access to retained session transcripts and shared output; do not copy the key
+into an issue, PR, command argument or rotation report.
+
+Rotation is an operator action requiring separate approval:
+
+1. Identify the affected key in Arize **Settings / API Keys** by its metadata and
+   the application's `ARIZE_API_KEY` reference. Inventory every development
+   consumer, including ignored environment files and running services.
+2. Create a replacement service key scoped to the same development space, with
+   the permissions required for existing trace ingestion and annotations. Keep
+   the old key valid during this short transition. Arize also supports a key
+   refresh with a grace period; a refresh without one invalidates it immediately.
+3. Save the new value directly in the approved secret source/private environment
+   editor. Update all consumers without printing it or putting it in shell
+   history. Preserve project/space IDs, endpoints, export flags and SQLite paths.
+4. Restart only the authorized development consumers so their exporters and
+   dispatchers use the new key. Keep the existing SQLite store and outbox intact.
+5. Verify a synthetic trace and, only where feedback export is already enabled,
+   a synthetic annotation on its recorded root span. Check a real provider
+   acknowledgment/receipt; queue flushing alone does not prove ingestion. Do not
+   enable comment export or replay private feedback for this check.
+6. Once every consumer is verified, revoke the exposed key, confirm it is rejected
+   and the replacement still works, and review relevant key-access activity.
+
+See the official [Arize key-management guidance](https://github.com/Arize-ai/arize-skills/blob/main/skills/arize-admin/SKILL.md)
+for scope and refresh/revocation semantics. No rotation is performed by tests.
+
+`tests/conftest.py` disables dotenv loading and clears inherited telemetry,
+feedback and local-research settings **before application imports**. Application
+DB/auth/AWS settings use synthetic test values. Tests opt into mocked telemetry
+and temporary feedback stores individually. No developer `.env` or live service
+key is needed. A subprocess regression deliberately fails an exporter assertion
+and checks that inherited/dotenv credential sentinels never reach its output.
+
 ## Offline tests
 
 ```bash

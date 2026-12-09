@@ -24,6 +24,8 @@ from fastapi.testclient import TestClient
 @pytest.fixture
 def telemetry(monkeypatch):
     obs.shutdown()
+    monkeypatch.setenv("CHATBOT_OBSERVABILITY_DESTINATION", "local_phoenix")
+    monkeypatch.setenv("CHATBOT_FEEDBACK_EXPORT_ENABLED", "false")
     monkeypatch.setenv("CHATBOT_OBSERVABILITY_ENABLED", "true")
     monkeypatch.setenv("APP_ENVIRONMENT", "development")
     monkeypatch.setenv("PHOENIX_COLLECTOR_ENDPOINT", "http://localhost:6006")
@@ -37,6 +39,206 @@ def spans(telemetry):
     provider, exporter = telemetry
     assert provider.force_flush(timeout_millis=1000)
     return exporter.get_finished_spans()
+
+
+@pytest.mark.parametrize(
+    "route",
+    [
+        "holdings",
+        "holdings_error",
+        "dividend",
+        "local_empty",
+        "local_disabled",
+        "local_guard",
+        "local_portfolio",
+    ],
+)
+def test_deterministic_paths_explain_absent_model_spans(telemetry, mocker, route):
+    mocker.patch.object(
+        chatbot.engine, "connect", side_effect=AssertionError("No database I/O")
+    )
+    model = mocker.patch.object(
+        chatbot, "_bedrock_client", side_effect=AssertionError("No model I/O")
+    )
+    mocker.patch.object(chatbot, "research_answer", return_value=None)
+    question = "Explain diversification"
+    if route in {"holdings", "holdings_error"}:
+        question = "What stocks does the grad fund hold?"
+        mocker.patch.object(
+            chatbot.chatbot_holdings, "answer", return_value="Synthetic holdings"
+        )
+        if route == "holdings_error":
+            chatbot.chatbot_holdings.answer.side_effect = RuntimeError(
+                "Synthetic failure"
+            )
+    elif route == "dividend":
+        question = "What is our current dividend yield?"
+    else:
+        if route == "local_portfolio":
+            question = "Describe portfolio diversification"
+        mocker.patch.object(chatbot.local_research, "configured", return_value=True)
+        mocker.patch.object(chatbot.local_research, "model_enabled", return_value=False)
+        sources = (
+            []
+            if route == "local_empty"
+            else [
+                {
+                    "excerpt": "Synthetic evidence",
+                    "citation": 1,
+                    "documentKey": "synthetic.pdf",
+                }
+            ]
+        )
+        mocker.patch.object(
+            chatbot.local_research, "_query", return_value={"sources": sources}
+        )
+        if route == "local_guard":
+            mocker.patch.object(
+                chatbot, "research_answer", return_value="Synthetic guarded answer"
+            )
+    events = list(chatbot.stream_chat_events(question, "synthetic-request", "grad"))
+    assert "event: done" in events[-1]
+    model.assert_not_called()
+    result = spans(telemetry)
+    root = next(s for s in result if s.name == "chatbot.request")
+    assert root.attributes["research.path"] == "deterministic"
+    assert (
+        root.attributes["research.outcome"]
+        == {
+            "holdings": "guard_answered",
+            "holdings_error": "error",
+            "dividend": "clarification",
+            "local_empty": "guard_abstained",
+            "local_disabled": "guard_abstained",
+            "local_guard": "guard_answered",
+            "local_portfolio": "guard_abstained",
+        }[route]
+    )
+    expected_reason = {
+        "dividend": "period_required",
+        "local_empty": "no_sources",
+        "local_disabled": "model_disabled",
+        "local_portfolio": "portfolio_unavailable",
+        "holdings_error": "holdings_unavailable",
+    }.get(route)
+    if expected_reason:
+        assert root.attributes["research.reason"] == expected_reason
+    assert all(s.name not in {"chatbot.bedrock", "chatbot.embedding"} for s in result)
+    if route.startswith("local_"):
+        retrieval = next(s for s in result if s.name == "chatbot.retrieval")
+        assert retrieval.parent.span_id == root.context.span_id
+        assert retrieval.context.trace_id == root.context.trace_id
+        assert retrieval.attributes["retrieval.data_source"] == "local_research"
+        assert retrieval.attributes["retrieval.source_count"] == (
+            0 if route == "local_empty" else 1
+        )
+    else:
+        assert [s.name for s in result] == ["chatbot.request"]
+    assert "Synthetic evidence" not in repr([s.attributes for s in result])
+
+
+def test_otlp_transport_serializes_child_parent_ids(telemetry, pipeline):
+    from opentelemetry.exporter.otlp.proto.http.trace_exporter import OTLPSpanExporter
+    from opentelemetry.proto.collector.trace.v1.trace_service_pb2 import (
+        ExportTraceServiceRequest,
+    )
+    from opentelemetry.sdk.trace.export import SpanExportResult
+
+    list(chatbot.stream_chat_events("Synthetic question", "synthetic-export"))
+    result = spans(telemetry)
+    session = Mock()
+    session.post.return_value.status_code = 200
+    session.post.return_value.ok = True
+    session.request.return_value = session.post.return_value
+    exporter = OTLPSpanExporter(
+        endpoint="http://localhost:6006/v1/traces", session=session
+    )
+    try:
+        assert exporter.export(result) == SpanExportResult.SUCCESS
+        call = session.request.call_args or session.post.call_args
+        request = ExportTraceServiceRequest.FromString(call.kwargs["data"])
+        wire = [
+            s
+            for r in request.resource_spans
+            for scope in r.scope_spans
+            for s in scope.spans
+        ]
+        assert len(wire) == len(result)
+        root = next(s for s in wire if s.name == "chatbot.request")
+        assert not root.parent_span_id
+        ids = {s.span_id for s in wire}
+        assert all(s.trace_id == root.trace_id for s in wire)
+        assert all(s.parent_span_id in ids for s in wire if s is not root)
+        assert b"PRIVATE" not in call.kwargs["data"]
+        assert b"Synthetic question" not in call.kwargs["data"]
+    finally:
+        exporter.shutdown()
+
+
+def test_guard_after_database_retrieval_keeps_retrieval_children(
+    telemetry, pipeline, mocker
+):
+    mocker.patch.object(
+        chatbot, "research_answer", return_value="Synthetic guarded answer"
+    )
+    events = list(chatbot.stream_chat_events("Synthetic question", "synthetic-guard"))
+    assert "event: done" in events[-1]
+    pipeline.converse_stream.assert_not_called()
+    result = spans(telemetry)
+    by_name = {s.name: s for s in result}
+    assert set(by_name) == {
+        "chatbot.request",
+        "chatbot.embedding",
+        "chatbot.bedrock.embedding",
+        "chatbot.retrieval",
+    }
+    root = by_name["chatbot.request"]
+    assert root.attributes["research.path"] == "deterministic"
+    assert root.attributes["research.outcome"] == "guard_answered"
+    assert by_name["chatbot.retrieval"].parent.span_id == root.context.span_id
+    assert all(s.context.trace_id == root.context.trace_id for s in result)
+
+
+def test_rejected_model_answer_still_reports_model_execution(
+    telemetry, pipeline, mocker
+):
+    mocker.patch.object(chatbot, "is_research_question", return_value=True)
+    mocker.patch.object(chatbot, "research_answer", return_value=None)
+    mocker.patch.object(chatbot, "asserts_fund_purchase", return_value=True)
+    mocker.patch.object(chatbot, "thesis_answer", return_value="Synthetic fallback")
+
+    @obs.traced("chatbot.request", "CHAIN")
+    def request(question):
+        yield from chatbot._stream_answer(question, [], "synthetic", "grad")
+
+    assert "".join(request("PRIVATE question")) == "Synthetic fallback"
+    result = spans(telemetry)
+    root = next(s for s in result if s.name == "chatbot.request")
+    assert root.attributes["research.outcome"] == "model_rejected"
+    assert root.attributes["research.path"] == "model"
+    assert any(s.name == "chatbot.bedrock" for s in result)
+    assert all(s.context.trace_id == root.context.trace_id for s in result)
+
+
+def test_local_retrieval_error_is_parented_and_private(telemetry, mocker):
+    mocker.patch.object(chatbot.local_research, "configured", return_value=True)
+    mocker.patch.object(
+        chatbot.local_research, "_query", side_effect=RuntimeError("PRIVATE evidence")
+    )
+    model = mocker.patch.object(chatbot, "_bedrock_client")
+    events = list(
+        chatbot.stream_chat_events("Synthetic question", "synthetic-error", "grad")
+    )
+    assert "event: error" in events[-1]
+    model.assert_not_called()
+    result = spans(telemetry)
+    root = next(s for s in result if s.name == "chatbot.request")
+    child = next(s for s in result if s.name == "chatbot.retrieval")
+    assert child.parent.span_id == root.context.span_id
+    assert child.context.trace_id == root.context.trace_id
+    assert child.status.status_code == root.status.status_code == StatusCode.ERROR
+    assert root.attributes["research.outcome"] == "error"
+    assert "PRIVATE" not in repr([(s.attributes, s.events, s.status) for s in result])
 
 
 @pytest.fixture
@@ -305,6 +507,8 @@ def test_invalid_endpoint_rejected(url):
 
 
 def test_configuration_and_auth_header(monkeypatch, mocker):
+    monkeypatch.setenv("CHATBOT_OBSERVABILITY_DESTINATION", "local_phoenix")
+    monkeypatch.setenv("CHATBOT_FEEDBACK_EXPORT_ENABLED", "false")
     monkeypatch.setenv("CHATBOT_OBSERVABILITY_ENABLED", "true")
     monkeypatch.setenv("APP_ENVIRONMENT", "local")
     monkeypatch.setenv("PHOENIX_API_KEY", "private-key")

@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 import subprocess
 
+from app import observability as telemetry
 
 CHATBOT_ROOT = Path(__file__).resolve().parents[3] / "sf-chatbot"
 
@@ -59,7 +60,11 @@ def document(document_id, fund=None):
     ]
 
 
+@telemetry.traced("chatbot.retrieval", "RETRIEVER")
 def sources(question, fund=None):
+    span = telemetry.current_span()
+    span.set_attribute("retrieval.data_source", "local_research")
+    span.set_attribute("retrieval.source_count", 0)
     retrieved = _query({"question": question, "fund": fund})
     remaining = 24000
     selected = []
@@ -71,6 +76,7 @@ def sources(question, fund=None):
         remaining -= length
     if len(selected) < len(retrieved["sources"]):
         selected = [{**source, "targetSearchLimited": True} for source in selected]
+    span.set_attribute("retrieval.source_count", len(selected))
     return selected
 
 

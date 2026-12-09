@@ -711,7 +711,7 @@ def _stream_answer(question, sources, request_id, fund=None):
         answer = "".join(_generate_answer(question, sources, request_id, fund))
         if asserts_fund_purchase(answer):
             answer = thesis_answer("Why did the fund buy " + question, sources)
-            diagnostics.record(outcome="model_rejected", path="deterministic")
+            diagnostics.record(outcome="model_rejected", path="model")
         yield answer
     else:
         yield from _generate_answer(question, sources, request_id, fund)
@@ -723,6 +723,8 @@ def _generate_answer(
     request_id: str,
     fund: str | None = None,
 ) -> Iterator[str]:
+    from app import research_diagnostics as diagnostics
+
     if (
         local_research.configured()
         and not is_research_question(question)
@@ -735,13 +737,17 @@ def _generate_answer(
             or _fund_value_comparison(question)
         )
     ):
+        diagnostics.record(
+            path="deterministic",
+            outcome="guard_abstained",
+            reason="portfolio_unavailable",
+        )
         yield "This local test uses research documents only. Portfolio holdings, cost basis, trades and dividends require the separate portfolio database and are unavailable in this test mode."
         return
     if is_research_question(question):
         sources = research_sources(question, sources)
     guarded = research_answer(question, sources)
     if guarded is not None:
-        from app import research_diagnostics as diagnostics
         from app.services.chatbot_research import (
             target_claims,
             _thesis_points,
@@ -776,14 +782,18 @@ def _generate_answer(
         yield guarded
         return
     if local_research.configured() and not sources:
+        diagnostics.record(
+            path="deterministic", outcome="guard_abstained", reason="no_sources"
+        )
         yield "The local research does not provide enough evidence to answer this question. Try naming the company and the research topic."
         return
     if local_research.configured() and not local_research.model_enabled():
+        diagnostics.record(
+            path="deterministic", outcome="guard_abstained", reason="model_disabled"
+        )
         yield "Live answer generation is disabled for local research. The retrieved sources are available below."
         return
     model_id = os.getenv("BEDROCK_CHAT_MODEL_ID", "us.amazon.nova-2-lite-v1:0")
-    from app import research_diagnostics as diagnostics
-
     diagnostics.record(path="model")
     if sources:
         context = "\n\n".join(source_contexts(sources))
@@ -1178,7 +1188,11 @@ def stream_chat_events(
         if holdings:
             try:
                 response = chatbot_holdings.answer(question, resolution.subjects, fund)
+                diagnostics.record(outcome="guard_answered", path="deterministic")
             except Exception:
+                diagnostics.record(
+                    outcome="error", path="deterministic", reason="holdings_unavailable"
+                )
                 logger.exception("Holdings lookup failed request_id=%s", request_id)
                 response = "I could not read the portfolio database, so I cannot confirm the fund’s holdings. Please try again when the database connection is available."
             yield _sse("delta", {"text": response})
@@ -1188,6 +1202,9 @@ def stream_chat_events(
                 return
             yield _sse("delta", {"text": "\n\n"})
         if _dividend_yield_needs_period(question):
+            diagnostics.record(
+                outcome="clarification", path="deterministic", reason="period_required"
+            )
             scope = f" for {fund.replace('_', ' ').title()}" if fund else ""
             yield _sse(
                 "delta",

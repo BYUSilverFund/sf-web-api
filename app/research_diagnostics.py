@@ -15,6 +15,10 @@ ENUMS = {
         "no_explicit_thesis",
         "formula_or_unverified_cells",
         "no_sources",
+        "portfolio_unavailable",
+        "model_disabled",
+        "holdings_unavailable",
+        "period_required",
     },
     "outcome": {
         "started",
