@@ -51,10 +51,14 @@ def local_feedback(test_client, monkeypatch, tmp_path, mocker):
         test_client.app.dependency_overrides.pop(cognito_auth, None)
 
 
-def test_feedback_requires_authentication(test_client, tmp_path, monkeypatch):
+@pytest.mark.parametrize("kind", ["thumbs_up", "thumbs_down", "flag"])
+def test_feedback_requires_authentication(test_client, tmp_path, monkeypatch, kind):
     path = tmp_path / "feedback.sqlite3"
     monkeypatch.setenv("CHATBOT_FEEDBACK_DB_PATH", str(path))
-    assert test_client.post("/chat/feedback", json=submission()).status_code == 401
+    assert (
+        test_client.post("/chat/feedback", json=submission(kind=kind)).status_code
+        == 401
+    )
     assert not path.exists()
 
 
@@ -336,3 +340,19 @@ def test_feedback_removal_shares_feedback_rate_limits():
         AbuseProtectionMiddleware._route_group(f"/chat/feedback/{uuid4()}")
         == "feedback"
     )
+
+
+@pytest.mark.parametrize("comment", ["Synthetic café note\nSecond line 🔎", "x" * 2000])
+def test_flag_comment_survives_api_and_private_disk_storage(
+    test_client, local_feedback, comment
+):
+    payload = submission(kind="flag", comment=comment)
+    assert test_client.post("/chat/feedback", json=payload).status_code == 200
+    with sqlite3.connect(local_feedback) as db:
+        saved = json.loads(
+            db.execute("SELECT payload_json FROM chatbot_feedback").fetchone()[0]
+        )
+    assert saved["comment"] == comment
+    assert local_feedback.stat().st_mode & 0o777 == 0o600
+    # No unauthorised public review endpoint may expose saved reports.
+    assert test_client.get("/chat/feedback").status_code == 405

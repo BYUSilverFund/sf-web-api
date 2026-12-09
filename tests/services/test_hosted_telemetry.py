@@ -1093,3 +1093,22 @@ def test_preexisting_422_queue_retries_as_label_only_without_rewriting_feedback(
     assert after["last_error"] is None and after["delivered_at"] == 10**10
     assert rows("chatbot_feedback") == snapshots
     assert "PRIVATE" not in repr(body) and "synthetic-private-key" not in repr(body)
+
+
+def test_flag_comment_remains_local_after_opt_in_is_revoked(
+    hosted, monkeypatch, mocker
+):
+    data = payload(kind="flag", comment="Synthetic café note\nSecond line 🔎")
+    monkeypatch.setenv("CHATBOT_FEEDBACK_EXPORT_COMMENTS_ENABLED", "true")
+    link(hosted, data)
+    save_feedback(data, subject="owner", issuer="issuer")
+    assert "comment" in json.loads(rows()[0]["payload_json"])
+    monkeypatch.delenv("CHATBOT_FEEDBACK_EXPORT_COMMENTS_ENABLED")
+    post = mocker.patch.object(delivery, "_post", return_value=(202, b""))
+    assert delivery.deliver_due(hosted) == 1
+    context = json.loads(post.call_args.args[2]["annotations"][0]["values"][1]["text"])
+    assert "comment" not in context
+    assert (
+        json.loads(rows("chatbot_feedback")[0]["payload_json"])["comment"]
+        == data["comment"]
+    )
