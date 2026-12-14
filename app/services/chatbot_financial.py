@@ -45,6 +45,40 @@ def get_latest_dividends(fund: str, ticker: str | None = None) -> dict:
 FUND_VALUE_MAX_AGE_DAYS = 7
 
 
+def latest_fund_value(fund: str) -> dict:
+    """Read the latest finite reported value for one explicit fund; never guess dates."""
+    with engine.connect() as connection:
+        rows = (
+            connection.execute(
+                text("""
+                SELECT date, value, CURRENT_DATE AS reference_date
+                FROM fund_returns
+                WHERE client_account_id = :account_id AND date <= CURRENT_DATE
+                  AND value IS NOT NULL
+                  AND value::text NOT IN ('NaN', 'Infinity', '-Infinity')
+                ORDER BY date DESC LIMIT 2
+                """),
+                {"account_id": get_account_id_from_name(fund)},
+            )
+            .mappings()
+            .all()
+        )
+    if not rows:
+        return {"fund": fund, "status": "unavailable"}
+    row = rows[0]
+    value = Decimal(str(row["value"]))
+    if not value.is_finite() or (len(rows) > 1 and rows[1]["date"] == row["date"]):
+        raise ValueError("Latest fund value is invalid or ambiguous")
+    return {
+        "fund": fund,
+        "value": value,
+        "as_of_date": row["date"],
+        "status": "stale"
+        if row["date"] < row["reference_date"] - timedelta(days=FUND_VALUE_MAX_AGE_DAYS)
+        else "available",
+    }
+
+
 def compare_fund_values() -> dict:
     """Compare dashboard-reported values on one recent common date, never mixed dates."""
     funds = tuple(FUND_ALIASES)
