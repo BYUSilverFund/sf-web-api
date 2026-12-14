@@ -220,3 +220,18 @@ def test_direct_value_followup_preserves_date_without_financial_prose(
         )
     )
     assert "Which fund do you mean?" in other
+
+
+def test_fund_worth_question_keeps_financial_scope_over_general_classification(
+    pipeline, mocker
+):
+    lookup = mocker.patch.object(chatbot_fund_value, "latest_fund_value")
+    result = "".join(
+        chatbot.stream_chat_events(
+            "What is the Undergrad fund worth?", "combined-scope", "grad"
+        )
+    )
+    assert "different fund" in result and "event: done" in result
+    lookup.assert_not_called()
+    pipeline[0].converse_stream.assert_not_called()
+    chatbot.embed_question.assert_not_called()
