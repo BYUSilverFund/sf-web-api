@@ -1,3 +1,4 @@
+from datetime import date
 import hashlib
 import json
 from pathlib import Path
@@ -32,6 +33,36 @@ router = APIRouter()
 
 
 class ConversationContext(BaseModel):
+    topic: (
+        Literal[
+            "market_calendar", "data_dates", "funds", "research", "metrics", "website"
+        ]
+        | None
+    ) = None
+    metric: (
+        Literal[
+            "dividend yield",
+            "tracking error",
+            "information ratio",
+            "portfolio value",
+            "price target",
+            "target price",
+            "sharpe ratio",
+            "volatility",
+            "beta",
+            "alpha",
+            "total return",
+            "return",
+            "dividends",
+            "holdings",
+            "positions",
+            "weight",
+        ]
+        | None
+    ) = None
+    as_of: date | None = None
+    start_date: date | None = None
+    end_date: date | None = None
     intent: Literal["holdings"] | None = None
     model_config = {"extra": "forbid"}
     subjects: list[
@@ -86,7 +117,10 @@ def stream_chat(
             request.message,
             request_id,
             request.fund,
-            context=[item.model_dump() for item in request.context],
+            context=[
+                item.model_dump(mode="json", exclude_none=True)
+                for item in request.context
+            ],
         )
         if request.context
         else (
