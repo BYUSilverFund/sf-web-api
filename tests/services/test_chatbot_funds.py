@@ -75,11 +75,17 @@ def test_selection_reaches_retrieval_and_answer(mocker):
     answer = mocker.patch.object(
         chatbot, "_stream_answer", return_value=iter(["answer"])
     )
-    list(chatbot.stream_chat_events("Explain diversification", "req", "undergrad"))
-    retrieve.assert_called_once_with(
-        [1.0], "undergrad", question="Explain diversification"
+    list(
+        chatbot.stream_chat_events(
+            "Explain diversification in the research document", "req", "undergrad"
+        )
     )
-    answer.assert_called_once_with("Explain diversification", [], "req", "undergrad")
+    retrieve.assert_called_once_with(
+        [1.0], "undergrad", question="Explain diversification in the research document"
+    )
+    answer.assert_called_once_with(
+        "Explain diversification in the research document", [], "req", "undergrad"
+    )
 
 
 @pytest.mark.parametrize("fund", [None, *FUND_ALIASES])

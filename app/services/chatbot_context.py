@@ -3,6 +3,7 @@
 import re
 from dataclasses import dataclass
 from app.funds import normalize_fund
+from app.services import chatbot_knowledge as knowledge
 from app.services.chatbot_research import purchase_question, requested_tickers
 
 
@@ -53,9 +54,68 @@ class Resolution:
     subjects: list[str]
     clarification: str | None = None
     intent: str | None = None
+    general: bool = False
 
 
 def resolve(question, context, fund):
+    recent = [
+        t for t in context[-6:] if canonical_fund(t.get("fund")) == canonical_fund(fund)
+    ]
+    previous = recent[-1] if recent else {}
+    if re.fullmatch(r"\s*what about the other fund[?.!]?\s*", question, re.I):
+        if previous.get("topic") == "funds":
+            return Resolution(
+                "Explain the differences between Grad, Undergrad, and Quant educational tracks",
+                [],
+                general=True,
+            )
+        return Resolution(
+            question,
+            [],
+            "Which fund do you mean? Change the fund selector for its private research or financial data, or select All Funds for a comparison.",
+        )
+    dates = bool(
+        re.search(
+            r"^\s*why\b.*(?:date|updat|\b(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)\b)",
+            question,
+            re.I,
+        )
+    )
+    explanation = bool(
+        re.fullmatch(
+            r"\s*(?:what does (?:that|it) mean|how is (?:that|it) calculated)[?.!]?\s*",
+            question,
+            re.I,
+        )
+    )
+    if (dates or explanation) and not re.search(
+        r"\b(?:buy|bought|sell|sold|target|recommend|recommendation|thesis)\b",
+        question,
+        re.I,
+    ):
+        if explanation and not previous.get("metric") and not previous.get("topic"):
+            return Resolution(question, [], "Which metric or concept do you mean?")
+        hints = {
+            k: previous[k]
+            for k in ("topic", "metric", "as_of", "start_date", "end_date")
+            if previous.get(k)
+        }
+        import json
+
+        suffix = (
+            "\nUnverified reference hints (not financial evidence): "
+            + json.dumps(hints)
+            if hints
+            else ""
+        )
+        # Keep company subjects as metadata, but never use their old targets or values.
+        return Resolution(
+            ("Explain data dates and freshness. " if dates else "") + question + suffix,
+            previous.get("subjects", []),
+            general=True,
+        )
+    if knowledge.general_question(question):
+        return Resolution(question, [], general=True)
     if re.fullmatch(
         r"\s*(?:all(?: of them)?|all of those|every one|everything)[.!?]?\s*",
         question,

@@ -4,6 +4,7 @@ import re
 
 from app import observability as telemetry
 from app.services.chatbot_financial import latest_fund_value
+from app.services import chatbot_knowledge as knowledge
 
 
 def is_question(question: str) -> bool:
@@ -37,6 +38,7 @@ def answer(fund: str) -> tuple[str, str]:
     span = telemetry.current_span()
     span.set_attribute("tool.name", "get_latest_fund_value")
     result = latest_fund_value(fund)
+    knowledge.record_hint(result, "get_latest_fund_value")
     span.set_attribute("portfolio.value_status", result["status"])
     label = fund.replace("_", " ").title()
     if result["status"] == "unavailable":

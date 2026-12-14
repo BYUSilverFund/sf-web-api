@@ -587,6 +587,15 @@ def research_sources(question, sources):
 
 
 def is_research_question(question):
+    # Actual investment recommendations require scoped research. Educational
+    # definitions are routed separately and never enter this evidence guard.
+    if re.search(
+        r"\bshould\b.{0,60}\b(?:buy|sell|hold|invest)\b|"
+        r"\b(?:recommend|recommendation)\b.{0,60}\b(?:for|buy|sell|hold|invest)\b",
+        question,
+        re.I,
+    ):
+        return True
     if (
         thesis_question(question)
         or model_discovery(question)

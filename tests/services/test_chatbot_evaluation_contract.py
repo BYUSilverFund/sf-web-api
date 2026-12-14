@@ -48,7 +48,10 @@ def test_api_evidence_is_exactly_what_generation_received(test_client, mocker):
     text = client.converse_stream.call_args.kwargs["messages"][0]["content"][0]["text"]
     assert text == "Question:\nExplain\n\nRetrieved excerpts:\n" + "\n\n".join(
         payload["answerContexts"]
+    ) + "\n\nFoundational reference data (not research evidence):\n" + "\n\n".join(
+        payload["knowledgeContexts"]
     )
+    assert payload["knowledgeSources"]
 
 
 def test_actual_api_stream_with_actual_evaluation_parser(mocker):
