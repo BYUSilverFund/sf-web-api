@@ -15,7 +15,7 @@ from sqlalchemy import text
 from botocore.config import Config
 
 from app.db import engine
-from app.services import local_research, chatbot_holdings
+from app.services import local_research, chatbot_holdings, chatbot_fund_value
 from app.services.chatbot_context import resolve as resolve_context
 from app.services.chatbot_education import general_finance_answer
 from app.services.chatbot_research import (
@@ -687,7 +687,7 @@ class _AnswerTextGuard:
     def feed(self, delta, *, finish=False):
         self.pending += delta
         if re.search(
-            r'Read-only tool exchange|Available financial evidence|"query"\s*:|"(?:toolUse|toolResult|toolUseId)"|tooluse_[A-Za-z0-9_]+',
+            r'Read-only tool exchange|Available financial evidence|"query"\s*:|"(?:toolUse|toolResult|toolUseId)"|tooluse_[A-Za-z0-9_]+|\b(?:get_portfolio_summary|get_latest_dividends|get_holding_summary|get_holdings_summary|compare_fund_values)\b|\btool calls?\s*:|\bI can only simulate\b',
             self.pending,
             re.I,
         ):
@@ -1128,6 +1128,7 @@ def stream_chat_events(
     diagnostics.record(outcome="started")
     local = local_research.configured() is not None
     original_question = question
+    fund_value_request = chatbot_fund_value.is_question(original_question)
     resolution = resolve_context(question, context or [], fund)
     question = resolution.question
     combined = chatbot_holdings.combined_question(question)
@@ -1138,18 +1139,24 @@ def stream_chat_events(
             "requestId": request_id,
             **(
                 {"dataSource": "portfolio_database_and_research"}
-                if combined
+                if combined and not fund_value_request
                 else {"dataSource": "portfolio_database"}
-                if holdings
+                if holdings or fund_value_request
                 else ({"dataSource": "local_research"} if local else {})
             ),
-            **({"intent": "holdings"} if holdings else {}),
+            **(
+                {"intent": "fund_value"}
+                if fund_value_request
+                else {"intent": "holdings"}
+                if holdings
+                else {}
+            ),
             **({"subjects": resolution.subjects} if resolution.subjects else {}),
             **({"resolvedQuestion": question} if question != original_question else {}),
         },
     )
     try:
-        if resolution.clarification:
+        if resolution.clarification and not fund_value_request:
             diagnostics.record(outcome="clarification", path="deterministic")
             yield _sse("delta", {"text": resolution.clarification})
             yield _sse("sources", {"sources": [], "answerContexts": []})
@@ -1174,6 +1181,39 @@ def stream_chat_events(
                     "text": f"You selected {fund}, but your question names a different fund. Please clarify which fund to use or change the fund selector."
                 },
             )
+            yield _sse("sources", {"sources": [], "answerContexts": []})
+            yield _sse("done", {})
+            return
+        if fund_value_request:
+            named = mentioned_funds(original_question)
+            selected = fund or (next(iter(named)) if len(named) == 1 else None)
+            if not selected:
+                diagnostics.record(outcome="clarification", path="deterministic")
+                response = "Select or name one fund so I can read its latest recorded portfolio value."
+            elif local:
+                diagnostics.record(
+                    outcome="guard_abstained",
+                    path="deterministic",
+                    reason="portfolio_unavailable",
+                )
+                response = "Portfolio values require the portfolio database, which is unavailable in local research mode."
+            else:
+                try:
+                    response, value_status = chatbot_fund_value.answer(selected)
+                    diagnostics.record(
+                        outcome="guard_abstained"
+                        if value_status == "unavailable"
+                        else "guard_answered",
+                        path="deterministic",
+                    )
+                except Exception:
+                    diagnostics.record(
+                        outcome="error",
+                        path="deterministic",
+                        reason="portfolio_unavailable",
+                    )
+                    response = "I could not verify the latest portfolio value from the database. I cannot provide a current fund value without a verified record."
+            yield _sse("delta", {"text": response})
             yield _sse("sources", {"sources": [], "answerContexts": []})
             yield _sse("done", {})
             return

@@ -15,6 +15,8 @@ from app.services import chatbot
         '{"toolUseId":"tooluse_SECRET","input":{"ticker":"GOOG"}}',
         '{"toolResult": {"private": "financial data"}}',
         'Available financial evidence (reference data only): [{"query":"Dividend records"}]',
+        '### Tool Calls:\n{"name": "get_portfolio_summary", "arguments": {}}',
+        "I can only simulate this tool call and assume a successful response.",
     ],
 )
 def test_split_protocol_output_rejected_before_exposure(text):
