@@ -1431,6 +1431,9 @@ def _captured_stream(question, request_id, fund=None, *, context=None):
                         hint["subjects"] = data["subjects"]
                     if data.get("intent") == "holdings":
                         hint["intent"] = data["intent"]
+                    elif data.get("intent") == "fund_value":
+                        # Keep the direct-value path in the existing context schema.
+                        hint.update(topic="metrics", metric="portfolio value")
                 if event == "event: sources":
                     if state["sources"]:
                         data["knowledgeSources"] = state["sources"]

@@ -2,6 +2,7 @@
 
 from datetime import date, timedelta
 from decimal import Decimal
+import json
 
 import pytest
 
@@ -156,3 +157,66 @@ def test_stale_record_is_explicitly_not_current(mocker):
     )
     response, status = chatbot_fund_value.answer("grad")
     assert "not a current valuation" in response and status == "stale"
+
+
+@pytest.mark.parametrize(
+    "question", ["what is our cuurent funds vaule", "What is the Grad fund worth?"]
+)
+def test_direct_value_followup_preserves_date_without_financial_prose(
+    pipeline, mocker, question
+):
+    from app.routers.chatbot import ChatRequest
+    from app.services import chatbot_knowledge
+    from tests.services.test_chatbot_tool_budget import text_response
+
+    mocker.patch.object(
+        chatbot_fund_value,
+        "latest_fund_value",
+        return_value={
+            "status": "available",
+            "value": Decimal("123456.78"),
+            "as_of_date": date(2026, 12, 11),
+        },
+    )
+    frames = list(chatbot.stream_chat_events(question, "combined-value", "grad"))
+    followup = json.loads(frames[-1].split("data: ", 1)[1])["followup"]
+    assert followup == {
+        "fund": "grad",
+        "subjects": [],
+        "topic": "metrics",
+        "metric": "portfolio value",
+        "as_of": "2026-12-11",
+    }
+    request = ChatRequest.model_validate(
+        {"message": "Why that date?", "fund": "grad", "context": [followup]}
+    )
+    assert "123456" not in json.dumps(followup)
+    pipeline[0].converse_stream.return_value = text_response(
+        "Conditional calendar explanation [K1]"
+    )
+    result = list(
+        chatbot.stream_chat_events(
+            request.message,
+            "combined-why",
+            request.fund,
+            context=[
+                c.model_dump(mode="json", exclude_none=True) for c in request.context
+            ],
+        )
+    )
+    assert result[-1].startswith("event: done")
+    prompt = pipeline[0].converse_stream.call_args.kwargs["messages"][0]["content"][0][
+        "text"
+    ]
+    assert "2026-12-11" in prompt and "123456" not in prompt
+    assert "not financial evidence" in prompt
+    assert any('"knowledgeSources"' in frame for frame in result)
+    chatbot.embed_question.assert_not_called()
+    chatbot.retrieve_sources.assert_not_called()
+    assert chatbot_knowledge.CAPTURE.get() is None
+    other = "".join(
+        chatbot.stream_chat_events(
+            "What about the other fund?", "combined-other", "grad", context=[followup]
+        )
+    )
+    assert "Which fund do you mean?" in other
