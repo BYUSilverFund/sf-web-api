@@ -23,6 +23,18 @@ def build(root: Path, output: Path) -> dict:
         root / "Procfile",
         root / "requirements.txt",
     ]
+    knowledge_dir = application / "knowledge"
+    if (application / "services/chatbot_knowledge.py").is_file():
+        # Import only the offline loader; no app startup or cloud dependencies.
+        import importlib.util
+
+        spec = importlib.util.spec_from_file_location(
+            "knowledge_assets", application / "services/chatbot_knowledge.py"
+        )
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        module.documents()  # Missing/oversized assets fail packaging.
+        paths += [knowledge_dir / name for name in module.FILES]
     files = {}
     contents = {}
     for path in paths:

@@ -49,3 +49,20 @@ def test_changed_startup_command_requires_review(tmp_path):
     (root / "Procfile").write_text("web: run-migrations && uvicorn app.main:app\n")
     with pytest.raises(ValueError, match="Procfile"):
         build(root, tmp_path / "application.zip")
+
+
+def test_real_bundle_includes_only_allowlisted_markdown(tmp_path):
+    from pathlib import Path
+    from app.services import chatbot_knowledge as k
+
+    root = Path(__file__).resolve().parents[2]
+    output = tmp_path / "application.zip"
+    manifest = build(root, output)
+    expected = {"app/knowledge/" + name for name in k.FILES}
+    with zipfile.ZipFile(output) as bundle:
+        names = set(bundle.namelist())
+        assert {n for n in names if n.endswith(".md")} == expected
+        for name in expected:
+            assert bundle.read(name) == (root / name).read_bytes()
+            assert name in manifest["files"]
+        assert not any("README" in name or ".env" in name for name in names)

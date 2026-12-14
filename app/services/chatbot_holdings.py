@@ -4,6 +4,7 @@ import re
 from decimal import Decimal
 from sqlalchemy import text
 from app.db import engine
+from app.services.chatbot_knowledge import record_hint
 from app.utils import get_account_id_from_name
 
 
@@ -87,6 +88,7 @@ def answer(question, subjects, fund):
             .one()
         )
     date = row["as_of"]
+    record_hint(dict(row), "get_all_holdings_summary")
     label = fund.replace("_", " ").title()
     if date is None:
         return f"The portfolio database has no dated holdings for {label}, so I cannot confirm whether it holds {ticker}."
@@ -124,6 +126,7 @@ def list_holdings(fund):
             .mappings()
             .all()
         )
+    record_hint(dict(rows[0]) if rows else {}, "get_all_holdings_summary")
     label = fund.replace("_", " ").title()
     if not rows or rows[0]["as_of"] is None:
         return f"The portfolio database has no dated holdings for {label}."
@@ -181,6 +184,7 @@ def highest_value_holdings(fund):
             .mappings()
             .all()
         )
+    record_hint(dict(rows[0]) if rows else {}, "get_all_holdings_summary")
     label = fund.replace("_", " ").title()
     if not rows or rows[0]["as_of"] is None:
         return f"The portfolio database has no dated holdings for {label}."

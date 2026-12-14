@@ -61,7 +61,7 @@ def test_deterministic_paths_explain_absent_model_spans(telemetry, mocker, route
         chatbot, "_bedrock_client", side_effect=AssertionError("No model I/O")
     )
     mocker.patch.object(chatbot, "research_answer", return_value=None)
-    question = "Explain diversification"
+    question = "Explain diversification in the research document"
     if route in {"holdings", "holdings_error"}:
         question = "What stocks does the grad fund hold?"
         mocker.patch.object(
