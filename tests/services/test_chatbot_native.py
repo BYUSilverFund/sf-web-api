@@ -146,10 +146,11 @@ def test_real_database_resolves_all_twelve_download_references(
     from app.services import chatbot_documents
 
     mocker.patch.object(chatbot_documents, "engine", chatbot.engine)
+    expected_sizes = {}
     s3 = mocker.patch.object(chatbot_documents, "s3_client").return_value
     s3.head_object.side_effect = lambda **params: {
         "ETag": params["IfMatch"],
-        "ContentLength": 100,
+        "ContentLength": expected_sizes[params["Key"]],
     }
     body = MagicMock()
     body.iter_chunks.side_effect = lambda **kwargs: iter([b"synthetic original"])
@@ -168,6 +169,11 @@ def test_real_database_resolves_all_twelve_download_references(
             .all()
         )
         assert len(states) == 12
+        # Match the real stored provenance instead of inventing a source size.
+        expected_sizes.update(
+            (row["metadata"]["source_path"], row["metadata"].get("source_bytes", 100))
+            for row in states
+        )
         for row in states:
             metadata = row["metadata"]
             response = test_client.get(
