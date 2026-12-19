@@ -22,6 +22,11 @@ TODAY = date(2026, 12, 14)
         "What is our portfolio value today?",
         "Show the latest fund value",
         "What are our current fund assets?",
+        "What's our fund worth?",
+        "What’s our fund value?",
+        "What is Grad worth?",
+        "What's the Graduate fund balance?",
+        "What is our current fund balance?",
     ],
 )
 def test_value_questions_use_database_before_research_or_model(
@@ -68,6 +73,13 @@ def test_value_questions_use_database_before_research_or_model(
         "What is the current fund return?",
         "What is the current Netflix valuation model?",
         "Calculate per-share NAV",
+        "What's fund value mean?",
+        "What is Grad worth to students?",
+        "What is the value of the Grad educational track?",
+        "What is Quant's balance strategy?",
+        "What is portfolio value?",
+        "What's portfolio value?",
+        "What is a portfolio value?",
     ],
 )
 def test_value_route_does_not_hijack_other_intents(question):
@@ -75,9 +87,38 @@ def test_value_route_does_not_hijack_other_intents(question):
 
 
 @pytest.mark.parametrize(
+    "question",
+    [
+        "What is portfolio value?",
+        "Explain portfolio value",
+        "How do Grad, Undergrad and Quant differ?",
+        "What is Grad worth to students?",
+    ],
+)
+def test_public_tracks_and_metric_definitions_stay_general(pipeline, mocker, question):
+    from tests.services.test_chatbot_tool_budget import text_response
+
+    lookup = mocker.patch.object(chatbot_fund_value, "latest_fund_value")
+    pipeline[0].converse_stream.return_value = text_response(
+        "General educational explanation [K1]"
+    )
+    result = "".join(chatbot.stream_chat_events(question, "public-definition", "grad"))
+    assert "event: done" in result and '"knowledgeSources"' in result
+    lookup.assert_not_called()
+    chatbot.embed_question.assert_not_called()
+    chatbot.retrieve_sources.assert_not_called()
+    assert "toolConfig" not in pipeline[0].converse_stream.call_args.kwargs
+
+
+@pytest.mark.parametrize(
     "mode", ["missing", "exception", "local", "no_fund", "conflict"]
 )
-def test_no_verified_value_never_falls_back_to_a_model(pipeline, mocker, mode):
+@pytest.mark.parametrize(
+    "value_question", ["What is our current fund value?", "What's our fund balance?"]
+)
+def test_no_verified_value_never_falls_back_to_a_model(
+    pipeline, mocker, mode, value_question
+):
     lookup = mocker.patch.object(
         chatbot_fund_value, "latest_fund_value", return_value={"status": "unavailable"}
     )
@@ -86,7 +127,7 @@ def test_no_verified_value_never_falls_back_to_a_model(pipeline, mocker, mode):
     if mode == "local":
         mocker.patch.object(chatbot.local_research, "configured", return_value=True)
     question = (
-        "What is our current fund value?"
+        value_question
         if mode != "conflict"
         else "What is Undergrad's current fund value?"
     )
@@ -113,6 +154,46 @@ def test_named_fund_without_selection_is_explicit(pipeline, mocker):
         )
     )
     lookup.assert_called_once_with("grad")
+
+
+@pytest.mark.parametrize(
+    "question",
+    [
+        "What is Undergrad worth?",
+        "What's Undergrad's fund balance?",
+        "What’s Quant worth?",
+    ],
+)
+def test_named_value_variants_cannot_bypass_selected_fund(pipeline, mocker, question):
+    lookup = mocker.patch.object(chatbot_fund_value, "latest_fund_value")
+    result = "".join(
+        chatbot.stream_chat_events(question, "named-variant-scope", "grad")
+    )
+    assert "different fund" in result and "event: done" in result
+    lookup.assert_not_called()
+    pipeline[0].converse_stream.assert_not_called()
+    chatbot.embed_question.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "question,fund",
+    [
+        ("What is Grad worth?", "grad"),
+        ("What's the Quant fund balance?", "quant"),
+        ("What’s Quant Paper worth?", "quant_paper"),
+    ],
+)
+def test_named_value_variants_without_selection_use_only_explicit_fund(
+    pipeline, mocker, question, fund
+):
+    lookup = mocker.patch.object(
+        chatbot_fund_value, "latest_fund_value", return_value={"status": "unavailable"}
+    )
+    result = "".join(chatbot.stream_chat_events(question, "named-variant", None))
+    assert "event: done" in result
+    lookup.assert_called_once_with(fund)
+    pipeline[0].converse_stream.assert_not_called()
+    chatbot.embed_question.assert_not_called()
 
 
 @pytest.mark.parametrize("days,status", [(1, "available"), (20, "stale")])
@@ -160,10 +241,17 @@ def test_stale_record_is_explicitly_not_current(mocker):
 
 
 @pytest.mark.parametrize(
-    "question", ["what is our cuurent funds vaule", "What is the Grad fund worth?"]
+    "question",
+    [
+        "what is our cuurent funds vaule",
+        "What is the Grad fund worth?",
+        "What's our fund worth?",
+        "What is Grad worth?",
+    ],
 )
+@pytest.mark.parametrize("explanation", ["Why that date?", "What does that mean?"])
 def test_direct_value_followup_preserves_date_without_financial_prose(
-    pipeline, mocker, question
+    pipeline, mocker, question, explanation
 ):
     from app.routers.chatbot import ChatRequest
     from app.services import chatbot_knowledge
@@ -188,7 +276,7 @@ def test_direct_value_followup_preserves_date_without_financial_prose(
         "as_of": "2026-12-11",
     }
     request = ChatRequest.model_validate(
-        {"message": "Why that date?", "fund": "grad", "context": [followup]}
+        {"message": explanation, "fund": "grad", "context": [followup]}
     )
     assert "123456" not in json.dumps(followup)
     pipeline[0].converse_stream.return_value = text_response(

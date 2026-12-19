@@ -3,6 +3,7 @@
 import re
 
 from app import observability as telemetry
+from app.funds import mentioned_funds
 from app.services.chatbot_financial import latest_fund_value
 from app.services import chatbot_knowledge as knowledge
 
@@ -17,18 +18,25 @@ def is_question(question: str) -> bool:
         "vlaue": "value",
         "valeu": "value",
     }
-    question = re.sub(r"\b\w+\b", lambda m: tokens.get(m[0], m[0]), question.lower())
+    question = re.sub(r"\bwhat['’]s\b", "what is", question.lower())
+    question = re.sub(r"\b\w+\b", lambda m: tokens.get(m[0], m[0]), question)
+    if re.fullmatch(
+        r"\s*what is (?:a |an )?(?:fund|portfolio) (?:value|balance)[?.!]*\s*",
+        question,
+    ):
+        return False
     if re.search(
         r"\b(?:documents?|manuals?|definitions?|define|explain|formulas?|equations?|"
         r"mean(?:s|ing)?|calculate\w*|polic\w*|holdings?|positions?|returns?|profits?|dividends?|thesis|models?|"
         r"compare|comparison|highest|largest|smallest|lowest|rank|changed?|"
-        r"historical|was|were|yesterday|last|between|since|20\d{2})\b",
+        r"historical|was|were|yesterday|last|between|since|students?|educational|"
+        r"tracks?|classes|curriculum|teams?|strategy|mandate|purpose|20\d{2})\b",
         question,
     ):
         return False
     return bool(
-        re.search(r"\b(?:funds?|portfolio)\b", question)
-        and re.search(r"\b(?:values?|worth|assets|size)\b", question)
+        (re.search(r"\b(?:funds?|portfolio)\b", question) or mentioned_funds(question))
+        and re.search(r"\b(?:values?|worth|assets|size|balance)\b", question)
         and re.search(r"\b(?:current|latest|recent|today|now|is|are)\b", question)
     )
 

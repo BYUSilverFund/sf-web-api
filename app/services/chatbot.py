@@ -1265,6 +1265,10 @@ def _stream_chat_events(
         if resolution.general:
             educational = general_finance_answer(original_question)
             if educational is not None:
+                diagnostics.record(outcome="guard_answered", path="deterministic")
+                telemetry.current_span().set_attribute(
+                    "answer.basis", "general_finance"
+                )
                 yield _sse("delta", {"text": educational})
             else:
                 with telemetry.closing_iterator(

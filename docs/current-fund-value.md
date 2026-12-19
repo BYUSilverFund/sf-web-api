@@ -5,6 +5,10 @@ portfolio-database lookup before research retrieval, embeddings, or model calls.
 Common transpositions in `current` and `value` are recognized only within this
 intent. The selected fund is preserved; conflicting fund names require
 clarification, and an unspecified fund is never guessed.
+Common contracted questions (`What's our fund worth?`), explicit reviewed fund
+names (`What is Grad worth?`), and fund/account balance wording use the same
+verified lookup. Educational track value, mandate, and strategy questions remain
+outside this financial route.
 
 The bounded SELECT reads the latest finite `fund_returns.value` for that account,
 excludes future dates, and rejects duplicate rows for the latest date. The answer

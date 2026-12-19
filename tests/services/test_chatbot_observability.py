@@ -42,6 +42,37 @@ def spans(telemetry):
 
 
 @pytest.mark.parametrize(
+    "question", ["What is tracking error?", "Explain tracking error formula"]
+)
+def test_general_educational_guard_has_terminal_diagnostics_without_fake_children(
+    telemetry, mocker, question
+):
+    model = mocker.patch.object(
+        chatbot, "_bedrock_client", side_effect=AssertionError("No model I/O")
+    )
+    embed = mocker.patch.object(
+        chatbot, "embed_question", side_effect=AssertionError("No embedding I/O")
+    )
+    retrieve = mocker.patch.object(
+        chatbot, "retrieve_sources", side_effect=AssertionError("No research I/O")
+    )
+    tool = mocker.patch.object(
+        chatbot, "_execute_tool", side_effect=AssertionError("No tool I/O")
+    )
+    assert chatbot.resolve_context(question, [], "grad").general is True
+    events = list(chatbot.stream_chat_events(question, "educational-guard", "grad"))
+    assert "event: done" in events[-1]
+    result = spans(telemetry)
+    assert [s.name for s in result] == ["chatbot.request"]
+    root = result[0]
+    assert root.attributes["research.outcome"] == "guard_answered"
+    assert root.attributes["research.path"] == "deterministic"
+    assert root.attributes["answer.basis"] == "general_finance"
+    for service in [model, embed, retrieve, tool]:
+        service.assert_not_called()
+
+
+@pytest.mark.parametrize(
     "route",
     [
         "holdings",
