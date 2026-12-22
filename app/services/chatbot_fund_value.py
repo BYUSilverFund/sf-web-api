@@ -3,7 +3,7 @@
 import re
 
 from app import observability as telemetry
-from app.funds import mentioned_funds
+from app.funds import FUND_ALIASES, mentioned_funds
 from app.services.chatbot_financial import latest_fund_value
 from app.services import chatbot_knowledge as knowledge
 
@@ -59,8 +59,7 @@ def answer(fund: str) -> tuple[str, str]:
     response = (
         f"{label}’s latest reported portfolio value is **{result['value']:,.2f}** "
         f"as of **{day}**, from the portfolio database. "
-        "This is the recorded account value, not a return or an individual holding. "
-        "The database does not identify the currency, so the amount is shown in stored reporting units."
+        "This is account value in stored reporting units (currency unspecified), not return or per-share NAV."
         + (
             " This record is more than seven days old; it is not a current valuation."
             if result["status"] == "stale"
@@ -68,3 +67,65 @@ def answer(fund: str) -> tuple[str, str]:
         )
     )
     return response, result["status"]
+
+
+def each_question(question: str) -> bool:
+    """Listing latest records is distinct from ranking on a common date."""
+    return is_question(question) and bool(
+        re.search(
+            r"\b(?:each|every|all(?: available| of the)?)\s+funds?\b", question, re.I
+        )
+    )
+
+
+@telemetry.traced("chatbot.tool", "TOOL")
+def answer_each() -> tuple[str, str]:
+    """Reuse the verified latest-record service; never mix dates into a ranking."""
+    telemetry.current_span().set_attribute("tool.name", "get_latest_fund_values")
+    lines = [
+        "| Fund | Latest recorded value | As of | Status |",
+        "| --- | ---: | --- | --- |",
+    ]
+    verified = False
+    for fund in FUND_ALIASES:
+        label = fund.replace("_", " ").title()
+        try:
+            result = latest_fund_value(fund)
+        except Exception:
+            lines.append(f"| {label} | Unverified | — | Lookup failed |")
+            continue
+        if result["status"] == "unavailable":
+            lines.append(f"| {label} | Unavailable | — | No recorded value |")
+            continue
+        verified = True
+        status = (
+            "Stale (over seven days old)"
+            if result["status"] == "stale"
+            else "Latest recorded"
+        )
+        lines.append(
+            f"| {label} | {result['value']:,.2f} | {result['as_of_date'].isoformat()} | {status} |"
+        )
+    lines.append(
+        "\nValues are account values in stored reporting units (currency unspecified), not real-time quotes. Dates may differ; no ranking or combined total is implied."
+    )
+    return "\n".join(lines), "available" if verified else "unavailable"
+
+
+@telemetry.traced("chatbot.tool", "TOOL")
+def date_context(fund: str) -> str:
+    """Recheck a value-date follow-up; client hints cannot establish freshness."""
+    telemetry.current_span().set_attribute("tool.name", "get_latest_fund_value")
+    try:
+        result = latest_fund_value(fund)
+    except Exception:
+        return "The latest portfolio date could not be rechecked. Do not confirm a latest date or diagnose a delay."
+    if result["status"] == "unavailable":
+        return "No recorded portfolio value is available. Do not confirm a latest date or diagnose a delay."
+    knowledge.record_hint(result, "get_latest_fund_value")
+    return (
+        f"Verified portfolio database metadata for this request: fund={fund}; "
+        f"latest recorded value date={result['as_of_date'].isoformat()}; status={result['status']}. "
+        "This is a record date, not proof of a trading session, real-time freshness, or the cause of a processing delay. "
+        "Use this rechecked date rather than client reference hints; no portfolio amount is supplied."
+    )

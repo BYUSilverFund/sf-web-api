@@ -76,7 +76,7 @@ def resolve(question, context, fund):
         )
     dates = bool(
         re.search(
-            r"^\s*why\b.*(?:date|updat|\b(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)\b)",
+            r"^\s*(?:why|(?:please )?explain(?: in detail)? why)\b.*(?:date|updat|\b(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)\b)",
             question,
             re.I,
         )

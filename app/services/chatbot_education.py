@@ -48,5 +48,11 @@ def general_finance_answer(question: str) -> str | None:
         r"|how (?:do (?:i|you)|to) (?:calculate|compute) tracking error)",
         normalized,
     ):
-        return TRACKING_ERROR_ANSWER
+        if re.search(r"formula|equation|calculat|comput|explain|detail", normalized):
+            return TRACKING_ERROR_ANSWER
+        return (
+            "**General finance definition:** tracking error measures the variability of a portfolio’s returns relative to its benchmark. "
+            "It is not a single period’s active return or a measured Silver Fund result. "
+            f"[MSCI IndexMetrics, Appendix A]({TRACKING_ERROR_SOURCE})"
+        )
     return None

@@ -809,6 +809,17 @@ def _generate_answer(
             "Use a database tool if it can answer the question."
         )
 
+    verified_date = ""
+    if (
+        general
+        and fund
+        and not local_research.configured()
+        and question.startswith("Explain data dates and freshness. ")
+        and knowledge.metric(question) == "portfolio value"
+    ):
+        verified_date = chatbot_fund_value.date_context(fund)
+        user_text += "\n\n" + verified_date
+
     selected = knowledge.select(question)
     knowledge_blocks = knowledge.blocks(selected)
     capture = knowledge.CAPTURE.get()
@@ -882,6 +893,10 @@ def _generate_answer(
             )
         }
     ]
+    system.append({"text": knowledge.response_style(question)})
+    calendar = knowledge.calendar_facts(question + "\n" + verified_date)
+    if calendar:
+        system.append({"text": calendar})
     system.append(
         {
             "text": (
@@ -1166,6 +1181,7 @@ def _stream_chat_events(
     local = local_research.configured() is not None
     original_question = question
     fund_value_request = chatbot_fund_value.is_question(original_question)
+    each_fund_request = chatbot_fund_value.each_question(original_question)
     resolution = resolve_context(question, context or [], fund)
     question = resolution.question
     combined = chatbot_holdings.combined_question(question)
@@ -1202,7 +1218,7 @@ def _stream_chat_events(
         if (
             (not resolution.general or fund_value_request)
             and fund
-            and _fund_value_comparison(question)
+            and (_fund_value_comparison(question) or each_fund_request)
         ):
             diagnostics.record(outcome="scope_rejected", path="deterministic")
             yield _sse(
@@ -1232,7 +1248,7 @@ def _stream_chat_events(
         if fund_value_request:
             named = mentioned_funds(original_question)
             selected = fund or (next(iter(named)) if len(named) == 1 else None)
-            if not selected:
+            if not selected and not each_fund_request:
                 diagnostics.record(outcome="clarification", path="deterministic")
                 response = "Select or name one fund so I can read its latest recorded portfolio value."
             elif local:
@@ -1244,7 +1260,11 @@ def _stream_chat_events(
                 response = "Portfolio values require the portfolio database, which is unavailable in local research mode."
             else:
                 try:
-                    response, value_status = chatbot_fund_value.answer(selected)
+                    response, value_status = (
+                        chatbot_fund_value.answer_each()
+                        if each_fund_request
+                        else chatbot_fund_value.answer(selected)
+                    )
                     diagnostics.record(
                         outcome="guard_abstained"
                         if value_status == "unavailable"
