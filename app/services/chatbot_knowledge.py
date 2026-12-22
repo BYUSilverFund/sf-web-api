@@ -66,6 +66,16 @@ def general_question(question):
     q = question.strip().lower()
     if re.search(r"\b(?:manual|memo|document|worksheet|policy)\b", q):
         return False
+    # Full-match concept pairs only: company names, actual quotes, and mixed
+    # recommendation requests must still take the evidence-protected lane.
+    if re.fullmatch(
+        r"(?:what is (?:the )?difference between|explain the difference between|compare) "
+        r"(?:a |the )?(?:price target|target price) (?:and|versus|vs\.?) (?:a |the )?market price[?.!]*"
+        r"|(?:what is (?:the )?difference between|explain the difference between|compare) "
+        r"(?:a |the )?market price (?:and|versus|vs\.?) (?:a |the )?(?:price target|target price)[?.!]*",
+        q,
+    ):
+        return True
     if q.startswith("compare") and not re.search(
         r"\b(?:track|tracks|class|classes|educational|differ|differences)\b", q
     ):
@@ -288,3 +298,61 @@ def record_hint(result, tool_name=None):
                 break
             except ValueError:
                 continue
+
+
+def response_style(question):
+    # Context resolution adds explanatory instructions, not a request for detail.
+    question = question.removeprefix("Explain data dates and freshness. ").split(
+        "\nUnverified reference hints", 1
+    )[0]
+    detailed = bool(
+        re.search(
+            r"\b(?:detail(?:ed|s)?|in depth|analysis|compare|comparison|explain|formula|equation|calculate|compute|step.by.step)\b",
+            question,
+            re.I,
+        )
+    )
+    return (
+        "Answer the question directly first. "
+        + (
+            "The user requests explanation, analysis or detail: give the necessary depth, without repetition. "
+            if detailed
+            else "For a routine question, use approximately 1–3 sentences, without headings or lists unless needed to enumerate requested records. "
+        )
+        + "Preserve essential caveats and citations; never truncate evidence or financial qualifications to meet a length target. "
+        "When using Markdown, put headings on their own lines and keep paragraphs and list blocks separate. "
+        "A generic freshness question needs only a short conditional explanation, not a multi-section essay. "
+        "Client reference dates are unverified: call them previously displayed dates, never verified latest records. "
+        "Do not diagnose processing delays or claim current data without a corresponding source check."
+    )
+
+
+def calendar_facts(question):
+    """Compute weekdays only for unambiguous complete dates, never session status."""
+    from datetime import date, datetime
+
+    dates = set()
+    for value in re.findall(r"\b\d{4}-\d{2}-\d{2}\b", question):
+        try:
+            dates.add(date.fromisoformat(value))
+        except ValueError:
+            pass
+    for value in re.findall(
+        r"\b(?:January|February|March|April|May|June|July|August|September|October|November|December|Jan|Feb|Mar|Apr|Jun|Jul|Aug|Sep|Oct|Nov|Dec) \d{1,2},? \d{4}\b",
+        question,
+        re.I,
+    ):
+        for fmt in ("%B %d %Y", "%b %d %Y"):
+            try:
+                dates.add(datetime.strptime(value.replace(",", "").title(), fmt).date())
+                break
+            except ValueError:
+                pass
+    facts = "; ".join(
+        f"{day.isoformat()} is {day.strftime('%A')}" for day in sorted(dates)
+    )
+    return (
+        "Computed calendar facts (not trading-session, database-freshness or processing evidence): "
+        + (facts + ". " if facts else "No unambiguous complete date was supplied. ")
+        + "Only state weekdays from these computed facts; do not invent dated examples or infer a year. A weekday does not prove a trading session or explain a delay."
+    )

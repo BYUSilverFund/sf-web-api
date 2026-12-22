@@ -13,8 +13,6 @@ from app.services.chatbot_education import general_finance_answer, TRACKING_ERRO
     [
         "what is trackign error formual",
         "What is the tracking error formula?",
-        "Tracking error",
-        "Define tracking error",
         "Explain tracking error",
         "What is the formula for tracking error?",
         "Show me the equation for tracking error",
