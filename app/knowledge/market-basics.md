@@ -42,3 +42,12 @@ Silver Fund's website uses this convention in its [alpha/beta guide](https://sil
 - **Liquidity:** ability to transact promptly without substantially moving price.
 
 General references: [SEC Investor.gov stocks](https://www.investor.gov/introduction-investing/investing-basics/investment-products/stocks) and [glossary](https://www.investor.gov/introduction-investing/investing-basics/glossary). Dashboard metric definitions require the more specific implementation context in [dashboard and data](dashboard-and-data.md).
+
+
+## Reviewed NYSE scheduled session dates, 2026–2028
+
+The existing PostgreSQL calendar records observed dates and may end before today. The API also carries the NYSE-published 2026–2028 holiday and early-close schedule, reviewed December 23, 2026, as a bounded fallback for scheduled U.S. cash-equity sessions. A missing database row does not negate an independently verified scheduled trading day. Early-close days are still trading days. Observed holidays, including the 2027 Juneteenth and Christmas observances, must use published dates rather than a bank calendar or a weekday-only guess.
+
+Source: [NYSE holidays and trading hours](https://www.nyse.com/trade/hours-calendars); [NYSE/ICE published 2026–2028 calendar](https://ir.theice.com/press/news-details/2025/NYSE-Group-Announces-2026-2027-and-2028-Holiday-and-Early-Closings-Calendar/default.aspx).
+
+This determines the published schedule, not live market status, unscheduled closures, every asset/exchange calendar, or portfolio freshness. Table observations and schedule conflicts must be surfaced instead of silently choosing a source. Unreviewed years have no schedule fallback. Keep the source, year bounds and reviewed exception dates together during future reviews; do not extend them by guessing.

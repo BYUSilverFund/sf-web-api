@@ -174,6 +174,45 @@ def compare_fund_values() -> dict:
     }
 
 
+# Reviewed 2026-12-23 against NYSE/ICE's published 2026–2028 calendar:
+# https://ir.theice.com/press/news-details/2025/NYSE-Group-Announces-2026-2027-and-2028-Holiday-and-Early-Closings-Calendar/default.aspx
+# Scheduled NYSE core U.S. cash-equity sessions only; not live exchange status.
+NYSE_SCHEDULE_SOURCE = "https://www.nyse.com/trade/hours-calendars"
+NYSE_HOLIDAYS = {
+    2026: "01-01 01-19 02-16 04-03 05-25 06-19 07-03 09-07 11-26 12-25",
+    2027: "01-01 01-18 02-15 03-26 05-31 06-18 07-05 09-06 11-25 12-24",
+    # No New Year's Day observance in 2028: January 1 falls on Saturday.
+    2028: "01-17 02-21 04-14 05-29 06-19 07-04 09-04 11-23 12-25",
+}
+NYSE_EARLY_CLOSES = {
+    "2026-11-27",
+    "2026-12-24",
+    "2027-11-26",
+    "2028-07-03",
+    "2028-11-24",
+}
+
+
+def published_nyse_session(day):
+    """Bounded reviewed schedule, never weekday-only inference or live status."""
+    if day.year not in NYSE_HOLIDAYS:
+        return None
+    scheduled = (
+        day.weekday() < 5
+        and day.strftime("%m-%d") not in NYSE_HOLIDAYS[day.year].split()
+    )
+    return {
+        "date": day.isoformat(),
+        "market": "NYSE U.S. cash-equity core session",
+        "scheduled_trading_day": scheduled,
+        "early_close": day.isoformat() in NYSE_EARLY_CLOSES,
+        "source": NYSE_SCHEDULE_SOURCE,
+        "reviewed_on": "2026-12-23",
+        "coverage_years": [2026, 2027, 2028],
+        "limitations": "Published schedule only; unscheduled closures, live open/closed status and portfolio processing are not verified. Does not establish other exchanges or asset calendars.",
+    }
+
+
 def calendar_context(requested_dates, *, portfolio_as_of=None, now=None):
     """Read the existing date-only session index, never infer close times/holidays."""
     from datetime import date
@@ -183,6 +222,11 @@ def calendar_context(requested_dates, *, portfolio_as_of=None, now=None):
     context = {
         **clock,
         "source": "public.calendar",
+        "published_nyse_schedule": [
+            schedule
+            for day in sorted(set(requested_dates) | {market_today})
+            if (schedule := published_nyse_session(day)) is not None
+        ],
         "portfolio_as_of": portfolio_as_of.isoformat() if portfolio_as_of else None,
         "limitations": (
             "Rows verify recorded trading-session dates only; no exchange, close time, "
@@ -298,11 +342,33 @@ def calendar_answer(question, *, local=False):
     )
     day = date.fromisoformat(result["market_date"])
     today = day.strftime("%A, %B %d, %Y")
+    schedule = None if local else published_nyse_session(day)
+    if (
+        schedule
+        and not schedule["scheduled_trading_day"]
+        and result.get("market_date_recorded")
+    ):
+        return f"Today is **{today}** (New York time). The database records a session, but the published NYSE schedule lists a non-trading day; these sources disagree, so I cannot confirm the session status."
     if result.get("status") == "available" and result.get("market_date_recorded"):
         return (
             f"Yes—today is **{today}** (New York time), and the database calendar lists it as a trading date. "
             "That confirms the date, not whether the session is open now or has finished."
         )
+    if schedule:
+        answer = (
+            f"Yes—today, **{today}**, is a scheduled NYSE U.S. equity trading day"
+            + (" with an early close" if schedule["early_close"] else "")
+            if schedule["scheduled_trading_day"]
+            else f"No—today, **{today}**, is not a scheduled NYSE U.S. equity trading day"
+        )
+        note = (
+            f"The database calendar ends on **{result['coverage_end']}**; that is separate from whether today's portfolio data has arrived."
+            if result.get("status") == "available"
+            and result.get("coverage_end")
+            and result["coverage_end"] < day
+            else "This published schedule does not establish live market status or portfolio-data freshness."
+        )
+        return f"{answer} ([NYSE calendar]({NYSE_SCHEDULE_SOURCE})). {note}"
     if result.get("status") == "available" and result.get("coverage_end"):
         end = result["coverage_end"]
         return (
