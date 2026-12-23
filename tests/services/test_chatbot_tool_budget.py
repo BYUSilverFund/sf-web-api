@@ -64,6 +64,11 @@ def pipeline(mocker, monkeypatch):
     provider = obs.initialize(exporter=exporter)
     mocker.patch.object(chatbot, "embed_question", return_value=[0.0])
     mocker.patch.object(chatbot, "retrieve_sources", return_value=[SOURCE])
+    mocker.patch.object(
+        chatbot.chatbot_financial,
+        "calendar_context",
+        return_value={"status": "unavailable"},
+    )
     client = mocker.patch.object(chatbot, "_bedrock_client").return_value
     execute = mocker.patch.object(
         chatbot, "execute_chatbot_tool", return_value={"private": "result"}

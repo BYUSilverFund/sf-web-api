@@ -49,6 +49,11 @@ def test_general_answers_never_require_private_research(mocker, fund, question):
     tool = mocker.patch.object(
         chatbot, "_execute_tool", side_effect=AssertionError("unexpected tool")
     )
+    mocker.patch.object(
+        chatbot.chatbot_financial,
+        "calendar_context",
+        return_value={"status": "unavailable"},
+    )
     client = mocker.patch.object(chatbot, "_bedrock_client").return_value
     client.converse_stream.return_value = {
         "stream": [
@@ -231,6 +236,11 @@ def test_context_schema_rejects_prose_invalid_dates_and_unsupported_metrics():
 def test_stream_state_survives_different_worker_contexts(mocker):
     from contextvars import Context
 
+    mocker.patch.object(
+        chatbot.chatbot_financial,
+        "calendar_context",
+        return_value={"status": "unavailable"},
+    )
     client = mocker.patch.object(chatbot, "_bedrock_client").return_value
     client.converse_stream.return_value = {
         "stream": [
@@ -269,6 +279,11 @@ def test_general_route_through_authenticated_schema_with_date_context(
 
     test_client = TestClient(create_app())
 
+    mocker.patch.object(
+        chatbot.chatbot_financial,
+        "calendar_context",
+        return_value={"status": "unavailable"},
+    )
     client = mocker.patch.object(chatbot, "_bedrock_client").return_value
     client.converse_stream.return_value = {
         "stream": [
@@ -314,6 +329,11 @@ def test_successful_tool_metadata_round_trip_and_followup_requeries(mocker):
         chatbot,
         "execute_chatbot_tool",
         return_value={"end": "2026-12-11", "start": "2026-11-01", "value": 321},
+    )
+    mocker.patch.object(
+        chatbot.chatbot_financial,
+        "calendar_context",
+        return_value={"status": "unavailable"},
     )
     client = mocker.patch.object(chatbot, "_bedrock_client").return_value
     tool_stream = {
@@ -364,6 +384,11 @@ def test_successful_tool_metadata_round_trip_and_followup_requeries(mocker):
 
 
 def test_knowledge_topic_hint_survives_date_only_question(mocker):
+    mocker.patch.object(
+        chatbot.chatbot_financial,
+        "calendar_context",
+        return_value={"status": "unavailable"},
+    )
     client = mocker.patch.object(chatbot, "_bedrock_client").return_value
     client.converse_stream.return_value = {
         "stream": [

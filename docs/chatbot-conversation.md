@@ -26,11 +26,27 @@ All generated answers receive a direct-answer-first policy: approximately 1–3 
 
 ## Calendar and freshness
 
-Explicit complete ISO and English month/day/year dates get Python-computed weekdays in the model's system context. December 22, 2026 is Tuesday; December 19 is Saturday. Ambiguous dates such as “Dec 11” get no inferred year or weekday. Computed weekdays do not establish exchange sessions, holidays, database freshness or processing status.
+The runtime now queries the existing `public.calendar` table through the existing SQLAlchemy engine, inside a read-only transaction. No calendar service, new library, schema, job or AWS configuration is introduced. Explicit date/session and close-time questions use the general lane without private research retrieval; company-specific and mixed financial requests retain their guards.
 
-A scoped portfolio-value date follow-up reuses the latest-value lookup to supply only the actual record date/status, not the amount, to the model. Missing/failed reads prohibit confirming a latest date. Client-supplied historical hints remain unverified, and pipeline delays cannot be diagnosed from either a weekday or the portfolio table. Other metric/date explanations remain conditional unless their corresponding source was actually checked.
+### Read-only inspection — December 23, 2026
 
-Expected short explanation: “The latest recorded value is dated [rechecked date]. Records can lag completed trading sessions, but that date alone does not tell us why a later record is absent.” This is a response-shape example, not a claim about a current record or observed model output.
+- Schema: one non-null `date DATE` column, protected by `calendar_pkey` (unique B-tree primary key).
+- Coverage at approximately 21:56–21:59 UTC: **1,753 rows, January 2, 2020 through December 22, 2026**. December 22 is present; December 23 is not. No future rows were found. Nearby recorded dates are December 18, 21 and 22; December 19 is absent.
+- The inspected years contain 253, 252, 251, 250, 252, 250 and 245 records respectively for 2020–2026. This is an observed date index, not a forward-looking complete exchange schedule.
+- No exchange identifier, market-open/close timestamp, early-close data, source version or refresh timestamp is stored. Recent coverage demonstrates data through December 22, not proof that its maintenance job is currently healthy or that a December 23 row is overdue. PostgreSQL statistics/autoanalyze do not establish last pipeline refresh. No pipeline code or configuration was inspected or changed.
+- No existing API reads, database views or SQL-function references to this table were found in the inspected API/database definitions. Its external pipeline usage remains outside this change's scope.
+
+### Evidence boundaries
+
+For date/freshness explanations, the server supplies its current UTC instant and derives the current New York calendar date using standard-library timezone handling. It separately reads calendar bounds, date membership, latest recorded date on/before that local date, and recorded rows after a portfolio date **only if that date was independently rechecked**. Browser hints can request membership checks but never establish the portfolio as-of date.
+
+A scoped portfolio-value follow-up continues to reuse the existing latest-value lookup, supplying only its actual record date/status to the model, not the amount. Every current/requested date is distinguished from actual portfolio data. A missing calendar row means **not recorded**, including inside coverage; it must not be labeled a verified holiday, exchange closure or processing failure. Counts after a portfolio date are counts of recorded dates, not proof of overdue updates or completed sessions. Empty/failed/stale coverage is explicitly surfaced; no weekday-based holiday fallback is permitted. Local research mode does not access the shared calendar.
+
+The table cannot establish an actual market-close time, whether today's session has finished, or a processing delay's cause. Do not turn a date-only row into a 4 p.m. close assumption, especially for early closes or an unspecified exchange. Server time is an instant, not a verified exchange schedule. Any future need for exact close timestamps requires separately reviewed authoritative schedule data; this change deliberately retains uncertainty instead of adding another calendar system.
+
+Complete ISO and English month/day/year dates still get Python-computed weekdays, independently of session membership. December 22, 2026 is Tuesday; December 19 is Saturday. Ambiguous dates such as “Dec 11” get no inferred year. Calendar arithmetic never establishes market-session status.
+
+Expected short response shape with the inspected snapshot: “The calendar records December 22, but has no December 23 entry yet. That does not establish a holiday, a completed session, or why portfolio processing has not produced a later record.” This is an illustrative response, not a live generated answer. Routine answers retain the existing 1–3 sentence policy; explicitly detailed questions may be longer.
 
 ## Verification
 

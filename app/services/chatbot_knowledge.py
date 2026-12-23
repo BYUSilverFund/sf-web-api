@@ -21,7 +21,7 @@ MAX_CONTEXT_CHARS = 9000
 # Internal per-request capture: reference text and tool metadata, never answer prose.
 CAPTURE = ContextVar("knowledge_capture", default=None)
 TOPICS = {
-    "market_calendar": r"trading days?|holidays?|market hours?|weekends?|friday|monday|calendar",
+    "market_calendar": r"trading days?|trading sessions?|holidays?|market hours?|market clos(?:e|es|ing)|weekends?|friday|monday|calendar",
     "data_dates": r"dates?|fresh|updated?|updating|as.of|latest available|stale|delay",
     "funds": r"grad|undergrad|quant|teams?|classes|join|apply|operations?|silver fund|organization",
     "research": r"research|valuation|cash flow|thesis|recommendation|price target|target price|backtest|fundamental",
@@ -66,6 +66,15 @@ def general_question(question):
     q = question.strip().lower()
     if re.search(r"\b(?:manual|memo|document|worksheet|policy)\b", q):
         return False
+    calendar_date = r"(?:today|\d{4}-\d{2}-\d{2}|(?:january|february|march|april|may|june|july|august|september|october|november|december|jan|feb|mar|apr|jun|jul|aug|sep|oct|nov|dec) \d{1,2},? \d{4})"
+    if re.fullmatch(
+        rf"(?:is|was) {calendar_date} (?:a |an )?(?:trading day|trading session|market holiday)[?.!]*",
+        q,
+    ) or re.fullmatch(
+        rf"(?:what time (?:does|did)|when (?:does|did)) (?:the )?market close(?: on)? {calendar_date}[?.!]*",
+        q,
+    ):
+        return True
     # Full-match concept pairs only: company names, actual quotes, and mixed
     # recommendation requests must still take the evidence-protected lane.
     if re.fullmatch(
@@ -327,8 +336,8 @@ def response_style(question):
     )
 
 
-def calendar_facts(question):
-    """Compute weekdays only for unambiguous complete dates, never session status."""
+def calendar_dates(question):
+    """Parse complete explicit dates without inventing missing years."""
     from datetime import date, datetime
 
     dates = set()
@@ -348,6 +357,12 @@ def calendar_facts(question):
                 break
             except ValueError:
                 pass
+    return dates
+
+
+def calendar_facts(question):
+    """Calendar weekday arithmetic is separate from recorded trading sessions."""
+    dates = calendar_dates(question)
     facts = "; ".join(
         f"{day.isoformat()} is {day.strftime('%A')}" for day in sorted(dates)
     )
