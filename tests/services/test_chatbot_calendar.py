@@ -294,3 +294,104 @@ def test_generated_answers_also_receive_current_server_date(mocker):
     system = str(client.converse_stream.call_args.kwargs["system"])
     assert "Current server clock" in system and "2026-12-23" in system
     assert "not proof of a market session" in system
+
+
+@pytest.mark.parametrize("fund", [None, "grad", "undergrad", "quant"])
+@pytest.mark.parametrize(
+    "question",
+    [
+        "what is today is it a trading day",
+        "What is today? Is it a trading day?",
+        "What's today's date, and is it a trading day?",
+        "what date is it and is today a trading day",
+        "What day is it today; is it a trading session?",
+        "Is today a trading day? What is today's date?",
+        "Please tell me what is today and is it a trading day",
+        "Could you please tell me what day is today and is it a trading day?",
+        "what is today, is it a trading-day please",
+        "Is it a trading day today?",
+    ],
+)
+@pytest.mark.parametrize("present", [True, False])
+def test_natural_combined_date_questions_never_ask_for_a_company(
+    mocker, fund, question, present
+):
+    clock = financial.server_clock(NOW)
+    lookup = mocker.patch.object(
+        financial,
+        "calendar_context",
+        return_value={
+            **clock,
+            "status": "available",
+            "market_date_recorded": present,
+            "coverage_end": date(2026, 12, 23) if present else date(2026, 12, 22),
+        },
+    )
+    client = mocker.patch.object(
+        chatbot, "_bedrock_client", side_effect=AssertionError("No model")
+    )
+    embed = mocker.patch.object(
+        chatbot, "embed_question", side_effect=AssertionError("No embedding")
+    )
+    retrieve = mocker.patch.object(
+        chatbot, "retrieve_sources", side_effect=AssertionError("No private research")
+    )
+    frames = list(
+        chatbot.stream_chat_events(
+            question,
+            "natural-calendar",
+            fund,
+            context=[{"fund": fund, "subjects": ["CELH"]}],
+        )
+    )
+    answer = "".join(
+        json.loads(frame.split("data: ", 1)[1]).get("text", "") for frame in frames
+    )
+    assert "Wednesday, December 23, 2026" in answer
+    assert "company" not in answer.lower() and "ticker" not in answer.lower()
+    assert ("Yes" in answer) if present else ("cannot determine" in answer)
+    assert len(answer) < 400 and answer.count(".") <= 2
+    lookup.assert_called_once_with([])
+    client.assert_not_called()
+    embed.assert_not_called()
+    retrieve.assert_not_called()
+    assert frames[-1].startswith("event: done")
+
+
+@pytest.mark.parametrize(
+    "question",
+    [
+        "what is today",
+        "What's today?",
+        "Please tell me today's date",
+        "what day of the week is today",
+        "what day is it",
+    ],
+)
+def test_natural_date_only_phrasing(mocker, question):
+    mocker.patch.object(
+        financial, "server_clock", return_value=financial.server_clock(NOW)
+    )
+    lookup = mocker.patch.object(
+        financial, "calendar_context", side_effect=AssertionError("Date needs no DB")
+    )
+    result = financial.calendar_answer(question)
+    assert "Wednesday, December 23, 2026" in result
+    lookup.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "question",
+    [
+        "What is today and what is CELH's price target?",
+        "Is today a trading day and list our holdings",
+        "What is today's date and what is the current Grad fund value?",
+        "What day is it and should I buy CELH?",
+        "Is today a trading day for CELH on its exchange?",
+        "What is today's price target?",
+        "What is today is it a trading day and show Quant positions",
+    ],
+)
+def test_natural_calendar_route_does_not_swallow_actual_financial_requests(question):
+    assert financial.calendar_intent(question) is None
+    assert financial.calendar_answer(question) is None
