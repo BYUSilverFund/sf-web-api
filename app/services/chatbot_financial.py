@@ -245,29 +245,51 @@ def server_clock(now=None):
     }
 
 
-def calendar_answer(question, *, local=False):
-    """Exact routine questions need no model to reinterpret incomplete coverage."""
+def calendar_intent(question):
+    """Parse whole date/session questions and their conjunctions, not keywords.
+
+    Requiring the complete input to match keeps company/portfolio requests out
+    of this deterministic route, including appended mixed-intent clauses.
+    """
     import re
+
+    q = question.lower().replace("’", "'")
+    q = re.sub(r"\bwhat's\b", "what is", q)
+    q = re.sub(r"\btoday's\b", "todays", q)
+    q = re.sub(r"trading-day", "trading day", q)
+    q = " ".join(re.sub(r"[?,.!;:]", " ", q).split())
+    q = re.sub(
+        r"^(?:can|could|would) you (?:please )?(?:tell me|check|confirm) ", "", q
+    )
+    q = re.sub(r"^(?:please )?(?:tell me )?", "", q)
+    q = re.sub(r" please$", "", q)
+    date_clause = (
+        r"(?:todays date|what is (?:today(?:s date)?|the date(?: today)?)|"
+        r"what (?:date|day) is (?:it(?: today)?|today)|"
+        r"what is the day today|what day of (?:the )?week is (?:it(?: today)?|today))"
+    )
+    session_clause = (
+        r"is (?:today|it|this) (?:a |an )?trading (?:day|session)(?: today)?"
+    )
+    join = r"\s+(?:(?:and(?: also)?|also|then)\s+)?"
+    if re.fullmatch(date_clause, q):
+        return "date"
+    if re.fullmatch(session_clause, q) or re.fullmatch(
+        rf"(?:{date_clause}{join}{session_clause}|{session_clause}{join}{date_clause})",
+        q,
+    ):
+        return "session"
+    return None
+
+
+def calendar_answer(question, *, local=False):
+    """Routine date/session questions need no model or company clarification."""
     from datetime import date
 
-    q = " ".join(question.lower().split()).strip(" ?.!").replace("’", "'")
-    date_question = q in {
-        "what is today's date",
-        "what's today's date",
-        "what is todays date",
-        "what date is it",
-        "what day is it today",
-        "what day is today",
-        "what is the date today",
-        "what is today's date and is it a trading day",
-    }
-    trading_question = bool(
-        re.fullmatch(r"is today (?:a |an )?(?:trading day|trading session)", q)
-    )
-    if not date_question and not trading_question:
+    intent = calendar_intent(question)
+    if intent is None:
         return None
-    combined = date_question and "trading day" in q
-    if date_question and not combined:
+    if intent == "date":
         clock = server_clock()
         day = date.fromisoformat(clock["market_date"])
         return f"Today is **{day.strftime('%A, %B %d, %Y')}** (New York time)."

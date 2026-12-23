@@ -64,3 +64,9 @@ A live answer after the table integration still incorrectly concluded “today i
 - Generated responses also receive current server-clock metadata, independent of a calendar lookup. Mixed company/financial questions do not enter the exact routine route.
 
 Example for the inspected December 23 snapshot: “Today is **Wednesday, December 23, 2026** (New York time). The database calendar only records dates through **2026-12-22**, so I cannot determine today's trading-day status from it.” This is intentionally not a fabricated yes/no: the date-only table provides no explicit negative session status or completeness/refresh guarantee.
+
+### Natural combined calendar questions
+
+The follow-up live question “what is today is it a trading day” exposed an exact-string gap: it was not recognized by the routine handler, so the generic pronoun resolver requested a company ticker. The handler now uses a complete-input grammar for date and trading-session clauses, either alone or combined in either order. It normalizes contractions, punctuation, whitespace, a trading-day hyphen, and polite prefixes/suffixes; conjunctions between the clauses are optional.
+
+Regression coverage includes the exact live phrase, punctuation-free and punctuated combinations, reversed clauses, date-only variants, all four primary fund selections, stale versus present calendar data, and prior company context. These requests bypass company clarification, private research, embeddings and model generation. Requests with additional company/portfolio instructions must fail the complete-input match and keep their existing financial routing. The response/date-evidence rules are unchanged: present session row gives yes; missing coverage stays unknown rather than an invented no.
