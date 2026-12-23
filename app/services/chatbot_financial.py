@@ -172,3 +172,64 @@ def compare_fund_values() -> dict:
         else [],
         "scope_note": "Ranking covers included funds only. Excluded funds cannot be claimed smaller. All ranked values use the same date.",
     }
+
+
+def calendar_context(requested_dates, *, portfolio_as_of=None, now=None):
+    """Read the existing date-only session index, never infer close times/holidays."""
+    from datetime import datetime, timezone
+    from zoneinfo import ZoneInfo
+
+    now = now or datetime.now(timezone.utc)
+    market_today = now.astimezone(ZoneInfo("America/New_York")).date()
+    context = {
+        "server_time_utc": now.astimezone(timezone.utc).isoformat(),
+        "market_date": market_today.isoformat(),
+        "market_date_timezone": "America/New_York",
+        "source": "public.calendar",
+        "portfolio_as_of": portfolio_as_of.isoformat() if portfolio_as_of else None,
+        "limitations": (
+            "Rows verify recorded trading-session dates only; no exchange, close time, "
+            "early-close schedule or maintenance timestamp is stored. Missing rows mean "
+            "not recorded, not a verified holiday or closure. A recorded date is not proof "
+            "the session has closed or portfolio processing completed. Do not diagnose "
+            "reporting delays or call the portfolio current from calendar coverage. Counts "
+            "after portfolio as-of measure recorded rows, not overdue updates or completed sessions."
+        ),
+    }
+    try:
+        with engine.connect() as connection:
+            # Applies only to this transaction; pool rollback clears it on return.
+            connection.execute(text("SET TRANSACTION READ ONLY"))
+            row = (
+                connection.execute(
+                    text("""
+                SELECT COUNT(*) AS recorded_dates,
+                       MIN(date) AS coverage_start, MAX(date) AS coverage_end,
+                       MAX(date) FILTER (WHERE date <= :market_today) AS latest_recorded_date,
+                       COUNT(*) FILTER (WHERE date = :market_today) > 0 AS market_date_recorded,
+                       COALESCE(ARRAY_AGG(date ORDER BY date) FILTER
+                         (WHERE date = ANY(CAST(:requested_dates AS date[]))), ARRAY[]::date[]) AS matched_dates,
+                       COUNT(*) FILTER (WHERE date > CAST(:portfolio_as_of AS date)
+                         AND date <= :market_today) AS recorded_dates_after_portfolio
+                FROM public.calendar
+                """),
+                    {
+                        "market_today": market_today,
+                        "requested_dates": sorted(set(requested_dates)),
+                        "portfolio_as_of": portfolio_as_of,
+                    },
+                )
+                .mappings()
+                .one()
+            )
+        context.update(dict(row))
+        context["status"] = "available" if row["recorded_dates"] else "empty"
+        context["requested_dates_not_recorded"] = sorted(
+            set(requested_dates) - set(row["matched_dates"])
+        )
+        if portfolio_as_of is None:
+            context["recorded_dates_after_portfolio"] = None
+    except Exception:
+        # Never export driver messages, connection configuration or SQL results.
+        context["status"] = "unavailable"
+    return context

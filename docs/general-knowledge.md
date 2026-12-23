@@ -162,3 +162,8 @@ paid model calls, ingestion, or publication. No infrastructure, schema, AWS/S3,
 prompt-cache, or embedding configuration is introduced. Production promotion
 remains separate. Roll back the frontend before the API if new clients have
 started sending the extended context fields.
+
+
+## Existing PostgreSQL session index (December 23 follow-up)
+
+The calendar fix now reads existing `public.calendar(date)` for recorded session-date membership, bounds and coverage. It uses the existing engine and read-only transactions; no new calendar service/library or pipeline is added. See [the current evidence and limitations](chatbot-conversation.md#read-only-inspection--december-23-2026). The date-only index has no close-time, exchange or refresh metadata: missing rows cannot prove holidays or processing delays, and current time alone cannot establish a completed session. The earlier no-feed implementation description refers to the original Markdown-only baseline; the table lookup now supplements it while preserving source boundaries and short-answer policy.
