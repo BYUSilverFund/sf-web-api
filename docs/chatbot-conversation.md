@@ -53,3 +53,14 @@ Expected short response shape with the inspected snapshot: “The calendar recor
 Run the full API suite, Ruff lint/format, and the conversation/current-value/knowledge/evidence regressions. Tests use mocked models, database lookups, and telemetry. They verify routing, source boundaries, current-request date evidence, date computation and prompt policy; they cannot establish live generated prose quality. No paid Bedrock calls, AWS changes, database writes, research changes or feedback changes are part of this work.
 
 After review and an API-first development deployment, verify actual all-fund records/dates, short and detailed follow-ups, concept definitions and specific-company abstentions with an explicitly approved model budget. Frontend scrolling/rendering changes are a separate PR and are compatible with the existing SSE contract.
+
+### Direct answers for today's date and session status
+
+A live answer after the table integration still incorrectly concluded “today is not a trading day” from an absent row, despite its preceding caveat. Prompt instructions alone did not prevent that contradiction or the multi-section response. Exact routine date/today-session questions now bypass model generation and return one or two sentences directly from server-clock and calendar data.
+
+- “What's today's date?” uses the server instant and explicitly labeled New York date; it needs neither a model nor the database.
+- “Is today a trading day?” answers **yes** when today's row exists. It does not claim the session is currently open or finished.
+- If coverage ends yesterday, the response says the table cannot determine today's status. If a row is absent even within coverage, it distinguishes a non-trading day from missing data instead of asserting either. Empty/unavailable calendars remain unknown.
+- Generated responses also receive current server-clock metadata, independent of a calendar lookup. Mixed company/financial questions do not enter the exact routine route.
+
+Example for the inspected December 23 snapshot: “Today is **Wednesday, December 23, 2026** (New York time). The database calendar only records dates through **2026-12-22**, so I cannot determine today's trading-day status from it.” This is intentionally not a fabricated yes/no: the date-only table provides no explicit negative session status or completeness/refresh guarantee.

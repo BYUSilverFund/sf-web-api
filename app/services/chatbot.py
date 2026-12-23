@@ -908,6 +908,26 @@ def _generate_answer(
             )
         }
     ]
+    clock = (
+        (calendar_context or {})
+        if (calendar_context or {}).get("market_date")
+        else chatbot_financial.server_clock()
+    )
+    system.append(
+        {
+            "text": "Current server clock (not proof of a market session or data freshness): "
+            + json.dumps(
+                clock
+                if calendar_context is None
+                else {
+                    k: clock[k]
+                    for k in ("server_time_utc", "market_date", "market_date_timezone")
+                    if k in clock
+                },
+                default=str,
+            )
+        }
+    )
     system.append({"text": knowledge.response_style(question)})
     calendar = knowledge.calendar_facts(
         question
@@ -1245,6 +1265,15 @@ def _stream_chat_events(
         },
     )
     try:
+        calendar_answer = chatbot_financial.calendar_answer(
+            original_question, local=local
+        )
+        if calendar_answer is not None:
+            diagnostics.record(outcome="guard_answered", path="deterministic")
+            yield _sse("delta", {"text": calendar_answer})
+            yield _sse("sources", {"sources": [], "answerContexts": []})
+            yield _sse("done", {})
+            return
         if resolution.clarification and not fund_value_request:
             diagnostics.record(outcome="clarification", path="deterministic")
             yield _sse("delta", {"text": resolution.clarification})
