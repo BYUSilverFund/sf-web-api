@@ -946,7 +946,7 @@ def _generate_answer(
                     + json.dumps(calendar_context, default=str)
                     + " Use matched dates only as recorded session dates, not completed sessions. "
                     "If unavailable, empty, missing a requested date, or behind the market-local current date, "
-                    "state that limitation; do not substitute weekday guesses, invent a holiday, "
+                    "state the table limitation; a separately reviewed published NYSE schedule can still establish a scheduled NYSE session date even if the table has no row. Do not substitute weekday guesses, invent a holiday, "
                     "infer close times, or diagnose pipeline delays. Server time is not a market-close schedule. "
                     "Only a separately rechecked portfolio date establishes its actual as-of date; browser hints do not. "
                     "Keep routine explanations to 1–3 sentences."

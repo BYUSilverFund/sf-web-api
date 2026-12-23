@@ -144,7 +144,7 @@ def test_session_questions_use_calendar_without_private_retrieval_or_paid_embedd
     assert "toolConfig" not in request
     policy = " ".join(x["text"] for x in request["system"])
     assert "Verified trading-date lookup" in policy and "2026-12-23" in policy
-    assert "do not substitute weekday guesses" in policy
+    assert "do not substitute weekday guesses" in policy.lower()
     assert "1–3 sentences" in policy
 
 
@@ -211,6 +211,7 @@ def test_today_answer_is_short_and_cannot_turn_missing_data_into_no(
 ):
     clock = financial.server_clock(NOW)
     mocker.patch.object(financial, "server_clock", return_value=clock)
+    mocker.patch.object(financial, "published_nyse_session", return_value=None)
     lookup = mocker.patch.object(
         financial,
         "calendar_context",
@@ -238,7 +239,7 @@ def test_today_answer_is_short_and_cannot_turn_missing_data_into_no(
         "not a trading day" not in answer
         and "not a recorded trading session" not in answer
     )
-    assert len(answer) < 400 and answer.count(".") <= 2
+    assert len(answer) < 450 and "###" not in answer
     assert answer.startswith("Yes") if present else not answer.startswith("Yes")
     if coverage == date(2026, 12, 22):
         assert "through **2026-12-22**" in answer and "cannot determine" in answer
@@ -349,8 +350,10 @@ def test_natural_combined_date_questions_never_ask_for_a_company(
     )
     assert "Wednesday, December 23, 2026" in answer
     assert "company" not in answer.lower() and "ticker" not in answer.lower()
-    assert ("Yes" in answer) if present else ("cannot determine" in answer)
-    assert len(answer) < 400 and answer.count(".") <= 2
+    assert "Yes" in answer
+    if not present:
+        assert "scheduled NYSE" in answer and "database calendar ends" in answer
+    assert len(answer) < 450 and "###" not in answer
     lookup.assert_called_once_with([])
     client.assert_not_called()
     embed.assert_not_called()
@@ -395,3 +398,140 @@ def test_natural_date_only_phrasing(mocker, question):
 def test_natural_calendar_route_does_not_swallow_actual_financial_requests(question):
     assert financial.calendar_intent(question) is None
     assert financial.calendar_answer(question) is None
+
+
+@pytest.mark.parametrize(
+    "day,expected,early",
+    [
+        (date(2026, 12, 23), True, False),
+        (date(2026, 12, 24), True, True),
+        (date(2026, 12, 25), False, False),
+        (date(2026, 12, 26), False, False),
+        (date(2026, 4, 3), False, False),
+        (date(2026, 7, 3), False, False),
+        (date(2027, 1, 1), False, False),
+        (date(2027, 6, 18), False, False),
+        (date(2027, 12, 24), False, False),
+        (date(2028, 1, 3), True, False),
+        (date(2028, 7, 3), True, True),
+        (date(2028, 7, 4), False, False),
+    ],
+)
+def test_reviewed_nyse_schedule_includes_holidays_observance_and_early_closes(
+    day, expected, early
+):
+    result = financial.published_nyse_session(day)
+    assert result["scheduled_trading_day"] is expected
+    assert result["early_close"] is early
+    assert result["source"] == "https://www.nyse.com/trade/hours-calendars"
+    assert "live open/closed status" in result["limitations"]
+
+
+@pytest.mark.parametrize("year", [2025, 2029, 2030])
+def test_published_schedule_never_extrapolates_unreviewed_years(year):
+    assert financial.published_nyse_session(date(year, 12, 23)) is None
+
+
+@pytest.mark.parametrize("status", ["available", "unavailable", "empty"])
+def test_december_23_schedule_answers_yes_despite_incomplete_database(mocker, status):
+    clock = financial.server_clock(NOW)
+    mocker.patch.object(
+        financial,
+        "calendar_context",
+        return_value={
+            **clock,
+            "status": status,
+            "coverage_end": date(2026, 12, 22),
+            "market_date_recorded": False,
+        },
+    )
+    client = mocker.patch.object(
+        chatbot, "_bedrock_client", side_effect=AssertionError("No model")
+    )
+    frames = list(
+        chatbot.stream_chat_events(
+            "what is today is it a trading day", "published-today"
+        )
+    )
+    answer = "".join(
+        json.loads(frame.split("data: ", 1)[1]).get("text", "") for frame in frames
+    )
+    assert answer.startswith("Yes") and "Wednesday, December 23, 2026" in answer
+    assert (
+        "scheduled NYSE" in answer and "NYSE calendar](https://www.nyse.com/" in answer
+    )
+    if status == "available":
+        assert "calendar ends on **2026-12-22**" in answer
+    else:
+        assert "live market status or portfolio-data freshness" in answer
+    assert "cannot determine" not in answer
+    assert "not a trading day" not in answer
+    assert (
+        "whether today's portfolio data has arrived" in answer
+        if status == "available"
+        else "portfolio-data freshness" in answer
+    )
+    client.assert_not_called()
+
+
+def test_published_holiday_can_answer_no_without_misreading_missing_row(mocker):
+    clock = financial.server_clock(NOW.replace(day=25))
+    mocker.patch.object(
+        financial,
+        "calendar_context",
+        return_value={
+            **clock,
+            "status": "available",
+            "coverage_end": date(2026, 12, 22),
+            "market_date_recorded": False,
+        },
+    )
+    answer = financial.calendar_answer("is today a trading day")
+    assert answer.startswith("No") and "Friday, December 25, 2026" in answer
+    assert "scheduled NYSE" in answer and "NYSE calendar]" in answer
+
+
+def test_conflicting_observation_and_schedule_is_not_silently_overridden(mocker):
+    clock = financial.server_clock(NOW.replace(day=25))
+    mocker.patch.object(
+        financial,
+        "calendar_context",
+        return_value={
+            **clock,
+            "status": "available",
+            "coverage_end": date(2026, 12, 25),
+            "market_date_recorded": True,
+        },
+    )
+    answer = financial.calendar_answer("is today a trading day")
+    assert "sources disagree" in answer and "cannot confirm" in answer
+    assert not answer.startswith(("Yes", "No"))
+
+
+def test_early_close_remains_a_scheduled_trading_day(mocker):
+    clock = financial.server_clock(NOW.replace(day=24))
+    mocker.patch.object(
+        financial,
+        "calendar_context",
+        return_value={
+            **clock,
+            "status": "available",
+            "coverage_end": date(2026, 12, 22),
+            "market_date_recorded": False,
+        },
+    )
+    answer = financial.calendar_answer("is today a trading day")
+    assert answer.startswith("Yes") and "with an early close" in answer
+    assert "already closed" not in answer
+
+
+def test_no_schedule_fallback_for_local_research(mocker):
+    mocker.patch.object(
+        financial, "server_clock", return_value=financial.server_clock(NOW)
+    )
+    lookup = mocker.patch.object(
+        financial, "calendar_context", side_effect=AssertionError("No shared DB")
+    )
+    answer = financial.calendar_answer("is today a trading day", local=True)
+    assert "cannot verify" in answer
+    lookup.assert_not_called()
