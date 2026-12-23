@@ -111,7 +111,6 @@ def test_outage_does_not_leak_credentials_or_manufacture_calendar_data(mocker):
     [
         "Is December 23, 2026 a trading day?",
         "Was December 22, 2026 a trading session?",
-        "Is today a trading day?",
         "What time does the market close today?",
         "Why is that the latest date?",
     ],
@@ -195,3 +194,103 @@ def test_company_claims_do_not_become_calendar_questions():
     assert not knowledge.general_question(
         "Is today a trading day and what is CELH's price target?"
     )
+
+
+@pytest.mark.parametrize(
+    "coverage,present,status",
+    [
+        (date(2026, 12, 22), False, "available"),
+        (date(2026, 12, 23), True, "available"),
+        (date(2026, 12, 24), False, "available"),
+        (None, False, "empty"),
+        (None, False, "unavailable"),
+    ],
+)
+def test_today_answer_is_short_and_cannot_turn_missing_data_into_no(
+    mocker, coverage, present, status
+):
+    clock = financial.server_clock(NOW)
+    mocker.patch.object(financial, "server_clock", return_value=clock)
+    lookup = mocker.patch.object(
+        financial,
+        "calendar_context",
+        return_value={
+            **clock,
+            "status": status,
+            "coverage_end": coverage,
+            "market_date_recorded": present,
+        },
+    )
+    client = mocker.patch.object(
+        chatbot, "_bedrock_client", side_effect=AssertionError("No model for today")
+    )
+    embed = mocker.patch.object(
+        chatbot, "embed_question", side_effect=AssertionError("No embeddings")
+    )
+    frames = list(chatbot.stream_chat_events("is today a trading day", "today-status"))
+    answer = "".join(
+        json.loads(f.split("data: ", 1)[1]).get("text", "") for f in frames
+    )
+    assert "Wednesday, December 23, 2026" in answer
+    assert "New York time" in answer
+    assert "UTC" not in answer and "Key points" not in answer and "###" not in answer
+    assert (
+        "not a trading day" not in answer
+        and "not a recorded trading session" not in answer
+    )
+    assert len(answer) < 400 and answer.count(".") <= 2
+    assert answer.startswith("Yes") if present else not answer.startswith("Yes")
+    if coverage == date(2026, 12, 22):
+        assert "through **2026-12-22**" in answer and "cannot determine" in answer
+    lookup.assert_called_once()
+    client.assert_not_called()
+    embed.assert_not_called()
+    assert frames[-1].startswith("event: done")
+
+
+@pytest.mark.parametrize(
+    "question", ["What's today's date?", "What is todays date", "What day is it today?"]
+)
+def test_date_only_uses_server_clock_without_database_or_model(mocker, question):
+    mocker.patch.object(
+        financial, "server_clock", return_value=financial.server_clock(NOW)
+    )
+    lookup = mocker.patch.object(
+        financial, "calendar_context", side_effect=AssertionError("No database needed")
+    )
+    client = mocker.patch.object(
+        chatbot, "_bedrock_client", side_effect=AssertionError("No model needed")
+    )
+    result = "".join(chatbot.stream_chat_events(question, "server-date"))
+    assert "Wednesday, December 23, 2026" in result
+    lookup.assert_not_called()
+    client.assert_not_called()
+
+
+def test_today_route_does_not_hijack_specific_financial_claims():
+    assert (
+        financial.calendar_answer(
+            "Is today a trading day and what is CELH's price target?"
+        )
+        is None
+    )
+    assert financial.calendar_answer("What is today's portfolio value?") is None
+
+
+def test_generated_answers_also_receive_current_server_date(mocker):
+    mocker.patch.object(
+        financial, "server_clock", return_value=financial.server_clock(NOW)
+    )
+    client = mocker.patch.object(chatbot, "_bedrock_client").return_value
+    client.converse_stream.return_value = text_response(
+        "A market price is an observed price [K2]."
+    )
+    list(
+        chatbot.stream_chat_events(
+            "What is the difference between a price target and a market price?",
+            "clock-in-prompt",
+        )
+    )
+    system = str(client.converse_stream.call_args.kwargs["system"])
+    assert "Current server clock" in system and "2026-12-23" in system
+    assert "not proof of a market session" in system

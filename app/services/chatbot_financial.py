@@ -176,15 +176,12 @@ def compare_fund_values() -> dict:
 
 def calendar_context(requested_dates, *, portfolio_as_of=None, now=None):
     """Read the existing date-only session index, never infer close times/holidays."""
-    from datetime import datetime, timezone
-    from zoneinfo import ZoneInfo
+    from datetime import date
 
-    now = now or datetime.now(timezone.utc)
-    market_today = now.astimezone(ZoneInfo("America/New_York")).date()
+    clock = server_clock(now)
+    market_today = date.fromisoformat(clock["market_date"])
     context = {
-        "server_time_utc": now.astimezone(timezone.utc).isoformat(),
-        "market_date": market_today.isoformat(),
-        "market_date_timezone": "America/New_York",
+        **clock,
         "source": "public.calendar",
         "portfolio_as_of": portfolio_as_of.isoformat() if portfolio_as_of else None,
         "limitations": (
@@ -233,3 +230,63 @@ def calendar_context(requested_dates, *, portfolio_as_of=None, now=None):
         # Never export driver messages, connection configuration or SQL results.
         context["status"] = "unavailable"
     return context
+
+
+def server_clock(now=None):
+    """Use the server instant, with an explicit market-date timezone."""
+    from datetime import datetime, timezone
+    from zoneinfo import ZoneInfo
+
+    now = now or datetime.now(timezone.utc)
+    return {
+        "server_time_utc": now.astimezone(timezone.utc).isoformat(),
+        "market_date": now.astimezone(ZoneInfo("America/New_York")).date().isoformat(),
+        "market_date_timezone": "America/New_York",
+    }
+
+
+def calendar_answer(question, *, local=False):
+    """Exact routine questions need no model to reinterpret incomplete coverage."""
+    import re
+    from datetime import date
+
+    q = " ".join(question.lower().split()).strip(" ?.!").replace("’", "'")
+    date_question = q in {
+        "what is today's date",
+        "what's today's date",
+        "what is todays date",
+        "what date is it",
+        "what day is it today",
+        "what day is today",
+        "what is the date today",
+        "what is today's date and is it a trading day",
+    }
+    trading_question = bool(
+        re.fullmatch(r"is today (?:a |an )?(?:trading day|trading session)", q)
+    )
+    if not date_question and not trading_question:
+        return None
+    combined = date_question and "trading day" in q
+    if date_question and not combined:
+        clock = server_clock()
+        day = date.fromisoformat(clock["market_date"])
+        return f"Today is **{day.strftime('%A, %B %d, %Y')}** (New York time)."
+    result = (
+        {**server_clock(), "status": "unavailable"} if local else calendar_context([])
+    )
+    day = date.fromisoformat(result["market_date"])
+    today = day.strftime("%A, %B %d, %Y")
+    if result.get("status") == "available" and result.get("market_date_recorded"):
+        return (
+            f"Yes—today is **{today}** (New York time), and the database calendar lists it as a trading date. "
+            "That confirms the date, not whether the session is open now or has finished."
+        )
+    if result.get("status") == "available" and result.get("coverage_end"):
+        end = result["coverage_end"]
+        return (
+            f"Today is **{today}** (New York time). "
+            f"The database calendar only records dates through **{end}**, so I cannot determine today's trading-day status from it."
+            if end < day
+            else f"Today is **{today}** (New York time). The calendar has no row for today; its date-only records do not establish whether this is a non-trading day or missing data."
+        )
+    return f"Today is **{today}** (New York time). The trading calendar is unavailable or empty, so I cannot verify whether today is a trading day."
